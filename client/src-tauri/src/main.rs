@@ -1,0 +1,234 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod demo;
+mod relay_client;
+mod server;
+mod win_overlay;
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{
+    Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+use lingkong_core::{
+    config::{DAEMON_PORT, generate_and_store_auth_token, read_auth_token},
+    dpi::enable_per_monitor_dpi_v2,
+    guard::start_hardware_guard,
+    single_instance::acquire_single_instance,
+    state::{LingKongState, TakeoverMode},
+};
+
+struct AuthTokenState(Arc<String>);
+
+#[derive(Serialize)]
+struct DaemonAuthInfo {
+    base_url: String,
+    token: String,
+}
+
+#[tauri::command]
+fn get_daemon_auth(auth: State<'_, AuthTokenState>) -> DaemonAuthInfo {
+    DaemonAuthInfo {
+        base_url: format!("http://127.0.0.1:{}", DAEMON_PORT),
+        token: auth.0.as_ref().clone(),
+    }
+}
+
+fn resolve_flights_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("Cargo.toml").exists() && anc.join("crates").exists() {
+                return anc.join("flights");
+            }
+        }
+    }
+    lingkong_core::config::app_data_dir().join("flights")
+}
+
+/// If another LingKong instance is already running, ask it to surface its main console window.
+fn wake_existing_instance() {
+    if let Some(token) = read_auth_token() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_millis(800))
+            .no_proxy()
+            .build();
+        if let Ok(c) = client {
+            let _ = c
+                .post(format!("http://127.0.0.1:{}/api/call", DAEMON_PORT))
+                .bearer_auth(token)
+                .json(&serde_json::json!({
+                    "name": "cua_session_control",
+                    "arguments": { "action": "show_console" }
+                }))
+                .send();
+        }
+    }
+}
+
+fn main() {
+    enable_per_monitor_dpi_v2();
+
+    let start_background = std::env::args().any(|a| a == "--background" || a == "--minimized");
+
+    // Enforce Single-Instance Guard: double-clicking lingkong.exe wakes existing console cleanly
+    let _single_instance_guard = match acquire_single_instance() {
+        Some(g) => g,
+        None => {
+            if !start_background {
+                wake_existing_instance();
+            }
+            return;
+        }
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let auth_token = Arc::new(generate_and_store_auth_token());
+    let state = Arc::new(LingKongState::new(resolve_flights_dir()));
+    start_hardware_guard(state.clone());
+
+    let state_for_setup = state.clone();
+    let token_for_setup = auth_token.clone();
+
+    tauri::Builder::default()
+        .manage(AuthTokenState(auth_token))
+        .invoke_handler(tauri::generate_handler![get_daemon_auth])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                if start_background {
+                    let _ = main_win.hide();
+                }
+                let main_clone = main_win.clone();
+                main_win.on_window_event(move |ev| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                        api.prevent_close();
+                        let _ = main_clone.hide();
+                    }
+                });
+            }
+
+            let overlay_win = WebviewWindowBuilder::new(
+                app,
+                "overlay",
+                WebviewUrl::App("index.html?view=overlay".into()),
+            )
+            .title("LingKong Overlay")
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .focused(false)
+            .visible(true)
+            .build()?;
+
+            let _ = win_overlay::configure_overlay_window(&overlay_win, true);
+
+            let show_item = MenuItem::with_id(
+                app,
+                "show_console",
+                "打开 LingKong 灵控中枢",
+                true,
+                None::<&str>,
+            )?;
+            let demo_item = MenuItem::with_id(
+                app,
+                "run_demo",
+                "▶ 一键演练橙光接管与轨迹特效",
+                true,
+                None::<&str>,
+            )?;
+            let stop_item = MenuItem::with_id(
+                app,
+                "stop_takeover",
+                "⏹ 立即停止 AI 接管",
+                true,
+                None::<&str>,
+            )?;
+            let quit_item =
+                MenuItem::with_id(app, "quit_app", "退出 LingKong 灵控", true, None::<&str>)?;
+            let tray_menu =
+                Menu::with_items(app, &[&show_item, &demo_item, &stop_item, &quit_item])?;
+
+            let st_tray = state_for_setup.clone();
+            let icon = app.default_window_icon().cloned().unwrap();
+            let _tray = TrayIconBuilder::new()
+                .icon(icon)
+                .tooltip("LingKong 灵控 · AI 桌面接管引擎")
+                .menu(&tray_menu)
+                .on_menu_event(move |app_h, event| match event.id.as_ref() {
+                    "show_console" => {
+                        if let Some(w) = app_h.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "run_demo" => {
+                        let st = st_tray.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = demo::run_live_demo_choreography(st).await;
+                        });
+                    }
+                    "stop_takeover" => {
+                        st_tray.set_session_mode(
+                            false,
+                            TakeoverMode::Idle,
+                            Some("⏹ 已从系统托盘手动结束接管".into()),
+                            false,
+                        );
+                    }
+                    "quit_app" => {
+                        app_h.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, ev| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
+                .build(app)?;
+
+            let mut rx = state_for_setup.events_tx.subscribe();
+            let emitter_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    let _ = emitter_handle.emit("hud-event", &ev);
+                }
+            });
+
+            relay_client::spawn_relay_tunnel_worker(state_for_setup.clone());
+
+            server::spawn_http_daemon(
+                state_for_setup.clone(),
+                handle,
+                token_for_setup,
+                DAEMON_PORT,
+            );
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running LingKong application");
+}

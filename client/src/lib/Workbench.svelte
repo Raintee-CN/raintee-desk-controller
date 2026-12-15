@@ -1,0 +1,338 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
+  import { api } from "./api";
+  import ViewportPanel from "./components/ViewportPanel.svelte";
+  import GuardTab from "./components/GuardTab.svelte";
+  import DevicesTab from "./components/DevicesTab.svelte";
+  import PrivacyTab from "./components/PrivacyTab.svelte";
+  import FlightsTab from "./components/FlightsTab.svelte";
+  import type {
+    FlightEventEntry,
+    FlightSessionSummary,
+    HudEvent,
+    PrivacyRule,
+    SessionSnapshot,
+    SomElement,
+    WindowEntry,
+  } from "./types";
+
+  let snapshot = $state<SessionSnapshot>({
+    active: false,
+    mode: "idle",
+    session_id: "-",
+    status_text: "正在连接灵控本地守护进程…",
+    cursor_x: 0,
+    cursor_y: 0,
+    active_monitor: 0,
+    action_count: 0,
+    glow_intensity: 0.88,
+    human_yield_enabled: true,
+    privacy_shield_enabled: true,
+    flight_recorder_enabled: true,
+    remote_access_enabled: false,
+    remote_read_only: false,
+    device_name: "本机",
+    device_id: "LK-000-000",
+    temp_pin: "------",
+    relay_enabled: false,
+    relay_connected: false,
+    updated_at: "",
+  });
+
+  let activeTab = $state<"guard" | "devices" | "privacy" | "flights">("devices");
+  let overlayMode = $state<"none" | "grid" | "som">("none");
+  let drawCursor = $state(true);
+  let excludeHudCapture = $state(true);
+
+  let previewSrc = $state<string | null>(null);
+  let previewMeta = $state<string>("点击「抓取显示器截图」预览大模型实际看到的画面与 AI 特殊准星光标");
+  let somElements = $state<SomElement[]>([]);
+  let isCapturing = $state(false);
+  let isRunningDemo = $state(false);
+
+  let privacyRules = $state<PrivacyRule[]>([]);
+  let desktopWindows = $state<WindowEntry[]>([]);
+  let flightSessions = $state<FlightSessionSummary[]>([]);
+  let selectedSessionId = $state<string>("");
+  let flightEvents = $state<FlightEventEntry[]>([]);
+  let mcpExePath = $state<string>("lingkong-mcp.exe");
+
+  const mcpConfigJson = $derived(
+    JSON.stringify(
+      {
+        mcpServers: {
+          lingkong: {
+            command: mcpExePath,
+            args: [],
+          },
+        },
+      },
+      null,
+      2
+    )
+  );
+
+  async function refreshHealth() {
+    try {
+      const d = await api.health();
+      if (d.snapshot) snapshot = d.snapshot;
+      if (d.mcp_exe_path) mcpExePath = d.mcp_exe_path;
+    } catch {
+      // ignore transient startup
+    }
+  }
+
+  async function refreshPrivacyAndWindows() {
+    const [pRes, wRes] = await Promise.all([
+      api.callTool("cua_privacy_shield", { action: "list" }),
+      api.callTool("cua_window_manage", { action: "list" }),
+    ]);
+    if (pRes.data?.rules) privacyRules = pRes.data.rules;
+    if (wRes.data?.windows) desktopWindows = wRes.data.windows;
+  }
+
+  async function refreshFlights() {
+    const res = await api.callTool("cua_flight_log", { action: "list_sessions", limit: 25 });
+    if (res.data?.sessions) {
+      flightSessions = res.data.sessions;
+      if (!selectedSessionId && flightSessions.length > 0) {
+        await loadSessionEvents(flightSessions[0].session_id);
+      }
+    }
+  }
+
+  async function loadSessionEvents(sid: string) {
+    selectedSessionId = sid;
+    const res = await api.callTool("cua_flight_log", {
+      action: "get_events",
+      session_id: sid,
+      limit: 40,
+    });
+    if (res.data?.events) flightEvents = res.data.events;
+  }
+
+  async function previewArchivedFrame(framePath: string) {
+    const d = await api.readFrame(framePath);
+    if (d.ok && d.base64_data) {
+      previewSrc = `data:${d.mime_type};base64,${d.base64_data}`;
+      previewMeta = `归档关键帧回放：${framePath}`;
+    }
+  }
+
+  async function triggerScreenshot() {
+    isCapturing = true;
+    try {
+      const res = await api.callTool("cua_screenshot", {
+        monitor: 0,
+        format: "webp",
+        max_width: 1440,
+        draw_cursor: drawCursor,
+        overlay: overlayMode,
+      });
+      if (res.image_base64) {
+        previewSrc = `data:${res.image_mime || "image/webp"};base64,${res.image_base64}`;
+        somElements = res.data?.som_elements || [];
+        previewMeta = res.text;
+      } else {
+        previewMeta = `截图返回异常: ${res.text}`;
+      }
+    } finally {
+      isCapturing = false;
+    }
+  }
+
+  async function triggerSessionAction(action: string, status_text?: string) {
+    await api.callTool("cua_session_control", { action, status_text });
+    await refreshHealth();
+  }
+
+  async function startLiveDemo() {
+    isRunningDemo = true;
+    try {
+      await api.runDemo();
+      setTimeout(() => {
+        isRunningDemo = false;
+        refreshFlights();
+      }, 6500);
+    } catch {
+      isRunningDemo = false;
+    }
+  }
+
+  async function patchConfig(patch: Record<string, unknown>) {
+    const d = await api.patchConfig(patch);
+    if (d.snapshot) snapshot = d.snapshot;
+  }
+
+  async function addPrivacyRule(pattern: string) {
+    await api.callTool("cua_privacy_shield", { action: "add", pattern });
+    await refreshPrivacyAndWindows();
+  }
+
+  async function removePrivacyRule(pattern: string) {
+    await api.callTool("cua_privacy_shield", { action: "remove", pattern });
+    await refreshPrivacyAndWindows();
+  }
+
+  async function testClickSom(tagId: number) {
+    await api.callTool("cua_click_element", { tag_id: tagId, button: "left" });
+  }
+
+  const modeBadge = $derived.by(() => {
+    switch (snapshot.mode) {
+      case "controlling":
+        return { label: "橙光接管中", cls: "bg-[#FF6A1A]/18 text-[#FF8C42] border-[#FF6A1A]/40" };
+      case "thinking":
+        return { label: "观察推理中", cls: "bg-[#22D3EE]/16 text-[#67E8F9] border-[#22D3EE]/40" };
+      case "yielded":
+        return { label: "人工礼让暂停", cls: "bg-[#F59E0B]/18 text-[#FCD34D] border-[#F59E0B]/40" };
+      case "blocked":
+        return { label: "安全熔断拦截", cls: "bg-[#EF4444]/18 text-[#FCA5A5] border-[#EF4444]/40" };
+      default:
+        return { label: "空闲待命", cls: "bg-slate-800 text-slate-300 border-slate-700" };
+    }
+  });
+
+  onMount(() => {
+    refreshHealth();
+    refreshPrivacyAndWindows();
+    refreshFlights();
+    setTimeout(triggerScreenshot, 450);
+
+    let unlisten: (() => void) | null = null;
+    listen<HudEvent>("hud-event", (ev) => {
+      const p = ev.payload;
+      if (p.event === "session_changed") snapshot = p.snapshot;
+      else if (p.event === "cursor_moved") {
+        snapshot.cursor_x = p.x;
+        snapshot.cursor_y = p.y;
+      } else if (p.event === "action_caption") {
+        snapshot.status_text = p.caption;
+        snapshot.action_count = p.action_count;
+      } else if (p.event === "guard_triggered") {
+        snapshot.status_text = p.reason;
+        snapshot.mode = p.mode;
+      }
+    }).then((fn) => (unlisten = fn));
+
+    const poll = setInterval(refreshHealth, 3000);
+    return () => {
+      clearInterval(poll);
+      if (unlisten) unlisten();
+    };
+  });
+</script>
+
+<div class="h-screen w-screen bg-[#12161F] text-[#EEF2F6] flex flex-col select-text overflow-hidden">
+  <header class="h-14 px-5 border-b border-white/8 bg-[#161B26] flex items-center justify-between shrink-0">
+    <div class="flex items-center gap-3.5">
+      <div class="w-3.5 h-3.5 rounded-full bg-[#FF6A1A] shadow-[0_0_12px_#FF6A1A]"></div>
+      <h1 class="text-base font-semibold tracking-tight text-white">LingKong 灵控中枢</h1>
+      <span class="px-2 py-0.5 text-[10px] rounded bg-white/6 text-[#94A3B8]">v0.5.0</span>
+      <span class="px-2.5 py-0.5 text-xs font-medium rounded-full border {modeBadge.cls}">
+        {modeBadge.label}
+      </span>
+      <span class="text-xs text-[#8C97A8] truncate max-w-[230px]">{snapshot.status_text}</span>
+    </div>
+
+    <div class="flex items-center gap-3 text-xs">
+      <div class="flex items-center gap-2 px-2.5 py-1 rounded bg-[#10141D] border border-white/10 tabular-nums">
+        <span class="w-2 h-2 rounded-full {!snapshot.relay_enabled ? 'bg-slate-500' : snapshot.relay_connected ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
+        <span class="text-[#94A3B8]">识别码</span>
+        <span class="font-mono font-semibold text-white">{snapshot.device_id}</span>
+        <span class="text-white/20">|</span>
+        <span class="text-[#94A3B8]">验证码</span>
+        <span class="font-mono font-semibold text-[#FF8C42]">{snapshot.temp_pin}</span>
+      </div>
+      <div class="px-2.5 py-1 rounded bg-[#10141D] border border-white/8 text-[#94A3B8] tabular-nums">
+        ({snapshot.cursor_x}, {snapshot.cursor_y})
+      </div>
+      {#if snapshot.active}
+        <button
+          onclick={() => triggerSessionAction("stop", "已手动释放桌面控制权")}
+          class="px-3 py-1.5 rounded-md bg-[#EF4444] hover:bg-[#DC2626] text-white font-medium transition cursor-pointer"
+        >
+          立即停止接管
+        </button>
+      {/if}
+    </div>
+  </header>
+
+  <div class="flex-1 flex min-h-0">
+    <ViewportPanel
+      bind:overlayMode
+      bind:drawCursor
+      {previewSrc}
+      {previewMeta}
+      {somElements}
+      {isCapturing}
+      {isRunningDemo}
+      onCapture={triggerScreenshot}
+      onStartDemo={startLiveDemo}
+      onSessionAction={triggerSessionAction}
+      onClickSom={testClickSom}
+    />
+
+    <aside class="w-[38%] flex flex-col min-h-0 bg-[#151A24]">
+      <nav class="flex border-b border-white/8 px-4 pt-3 gap-1 shrink-0">
+        <button
+          onclick={() => (activeTab = "guard")}
+          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'guard' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
+        >
+          安全护栏
+        </button>
+        <button
+          onclick={() => (activeTab = "devices")}
+          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'devices' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
+        >
+          设备互联
+        </button>
+        <button
+          onclick={() => { activeTab = "privacy"; refreshPrivacyAndWindows(); }}
+          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'privacy' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
+        >
+          隐私打码
+        </button>
+        <button
+          onclick={() => { activeTab = "flights"; refreshFlights(); }}
+          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'flights' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
+        >
+          飞行记录
+        </button>
+      </nav>
+
+      <div class="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+        {#if activeTab === "guard"}
+          <GuardTab
+            {snapshot}
+            bind:excludeHudCapture
+            {mcpConfigJson}
+            onPatchConfig={patchConfig}
+          />
+        {:else if activeTab === "devices"}
+          <DevicesTab onPatchConfig={patchConfig} />
+        {:else if activeTab === "privacy"}
+          <PrivacyTab
+            enabled={snapshot.privacy_shield_enabled}
+            rules={privacyRules}
+            windows={desktopWindows}
+            onToggleEnabled={(en) => patchConfig({ privacy_shield_enabled: en })}
+            onAddRule={addPrivacyRule}
+            onRemoveRule={removePrivacyRule}
+            onRefresh={refreshPrivacyAndWindows}
+          />
+        {:else}
+          <FlightsTab
+            sessions={flightSessions}
+            {selectedSessionId}
+            events={flightEvents}
+            onSelectSession={loadSessionEvents}
+            onPreviewFrame={previewArchivedFrame}
+            onRefresh={refreshFlights}
+          />
+        {/if}
+      </div>
+    </aside>
+  </div>
+</div>

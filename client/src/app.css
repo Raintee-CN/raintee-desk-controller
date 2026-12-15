@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+:root {
+  font-family: "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes aura-breathe-orange {
+  0%, 100% { opacity: 0.78; filter: saturate(1); }
+  50% { opacity: 1; filter: saturate(1.18); }
+}
+
+@keyframes aura-shimmer-cyan {
+  0%, 100% { opacity: 0.62; }
+  50% { opacity: 0.95; }
+}
+
+@keyframes aura-pulse-amber {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.88; }
+}
+
+@keyframes aura-flash-red {
+  0%, 100% { opacity: 0.95; }
+  50% { opacity: 0.35; }
+}
+
+.animate-aura-orange { animation: aura-breathe-orange 2.4s ease-in-out infinite; }
+.animate-aura-cyan { animation: aura-shimmer-cyan 2.0s ease-in-out infinite; }
+.animate-aura-amber { animation: aura-pulse-amber 1.8s ease-in-out infinite; }
+.animate-aura-red { animation: aura-flash-red 0.55s ease-in-out infinite; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.24); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.42); }

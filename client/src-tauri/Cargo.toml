@@ -1,0 +1,28 @@
+[package]
+name = "lingkong"
+version.workspace = true
+edition.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+lingkong-core = { path = "../crates/lingkong-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+reqwest.workspace = true
+tokio-tungstenite = "0.29"
+futures-util = "0.3"
+windows.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+flate2.workspace = true
