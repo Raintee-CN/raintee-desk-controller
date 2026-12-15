@@ -1,7 +1,8 @@
-# Only client and server sources belong at the root.
+# Publish project documentation, license, and source directories.
 /*
 !/.gitignore
 !/LICENSE
+!/README.md
 !/client/
 !/server/
 
