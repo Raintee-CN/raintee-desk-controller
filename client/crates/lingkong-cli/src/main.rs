@@ -77,11 +77,12 @@ fn resolve_relay_url(override_url: Option<&str>) -> Result<String> {
         .context("请先在设备互联中设置中继地址，或使用 --relay <URL>")
 }
 
-fn load_roster() -> DeviceRoster {
-    fs::read_to_string(app_data_dir().join("devices.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load_roster() -> Result<DeviceRoster> {
+    match fs::read_to_string(app_data_dir().join("devices.json")) {
+        Ok(raw) => serde_json::from_str(&raw).context("设备列表无效，已停止调用。"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeviceRoster::default()),
+        Err(e) => Err(e).context("无法读取设备列表，已停止调用。"),
+    }
 }
 
 fn save_roster(r: &DeviceRoster) -> Result<()> {
@@ -166,40 +167,163 @@ struct GlobalOpts {
     json_out: bool,
 }
 
-async fn resolve_endpoint(client: &Client, opts: &GlobalOpts) -> Result<(String, String, String)> {
-    // 1. Direct ephemeral connection via --code LK-XXX-XXX --pin <验证码>
+const VIEW_REQUIRED: &str =
+    "请先在灵控 Desktop 打开该设备的观屏，等待被控端同意共享后再执行远程命令。";
+
+fn saved_target<'a>(
+    roster: &'a DeviceRoster,
+    explicit: Option<&str>,
+) -> Result<Option<&'a RemoteDevice>> {
+    let target = explicit.unwrap_or(&roster.active_device_id).trim();
+    if target.eq_ignore_ascii_case("local") || target == "本机" {
+        return Ok(None);
+    }
+    let norm = normalize_code(target);
+    let mut matches = roster
+        .devices
+        .iter()
+        .filter(|d| d.id.eq_ignore_ascii_case(target) || d.id.eq_ignore_ascii_case(&norm));
+    let d = if let Some(found) = matches.next() {
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "目标设备 ID 重复，请检查设备列表。"
+        );
+        found
+    } else {
+        anyhow::ensure!(explicit.is_some(), "当前设备已不可用，请重新选择设备。");
+        let mut aliases = roster
+            .devices
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case(target));
+        let found = aliases.next().context("未找到设备，请先连接该设备。")?;
+        anyhow::ensure!(aliases.next().is_none(), "别名重复，请指定设备 ID。");
+        found
+    };
+    anyhow::ensure!(
+        !d.id.is_empty() && !d.id.eq_ignore_ascii_case("local") && d.id != "本机",
+        "无效的远程设备 ID。"
+    );
+    Ok(Some(d))
+}
+
+async fn resolve_endpoint(client: &Client, opts: &GlobalOpts) -> Result<RemoteDevice> {
     if let Some(raw_code) = opts.code.as_deref() {
         let code = normalize_code(raw_code);
+        anyhow::ensure!(
+            !code.is_empty() && !code.eq_ignore_ascii_case("local") && code != "本机",
+            "无效的远程识别码。"
+        );
         let pin = opts
             .pin
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .context("使用 --code 远控设备时必须同时提供 --pin <6位验证码>")?;
         let relay = resolve_relay_url(opts.relay.as_deref())?;
-        let url = format!("{}/relay/{}", relay, code);
-        return Ok((url, pin.trim().to_string(), code));
+        return Ok(RemoteDevice {
+            url: format!("{relay}/relay/{code}"),
+            token: pin.trim().to_string(),
+            name: code.clone(),
+            id: code,
+            note: String::new(),
+        });
     }
 
-    // 2. Named device or active device from roster
-    let roster = load_roster();
-    let target = opts.device.as_deref().unwrap_or(&roster.active_device_id);
-    if target.eq_ignore_ascii_case("local") || target == "本机" {
-        let tok = ensure_local_daemon(client).await?;
-        return Ok((LOCAL_DAEMON_BASE.to_string(), tok, "local".into()));
+    let roster = load_roster()?;
+    if let Some(remote) = saved_target(&roster, opts.device.as_deref())? {
+        return Ok(remote.clone());
     }
+    Ok(RemoteDevice {
+        id: "local".into(),
+        name: "local".into(),
+        url: LOCAL_DAEMON_BASE.into(),
+        token: ensure_local_daemon(client).await?,
+        note: String::new(),
+    })
+}
 
-    let norm = normalize_code(target);
-    if let Some(dev) = roster.devices.iter().find(|d| {
-        d.id.eq_ignore_ascii_case(target)
-            || d.id.eq_ignore_ascii_case(&norm)
-            || d.name.eq_ignore_ascii_case(target)
-    }) {
-        return Ok((dev.url.clone(), dev.token.clone(), dev.name.clone()));
+// A code can identify different machines on different relays. Never forward
+// the desktop's grant to an arbitrary --relay, or after a re-pair or switch.
+fn check_view_target(
+    roster: &DeviceRoster,
+    opts: &GlobalOpts,
+    remote: &RemoteDevice,
+) -> Result<()> {
+    let target = if opts.code.is_some() {
+        Some(remote.id.as_str())
+    } else {
+        opts.device.as_deref()
+    };
+    let current = saved_target(roster, target)
+        .ok()
+        .flatten()
+        .context(VIEW_REQUIRED)?;
+    anyhow::ensure!(
+        current.id == remote.id
+            && current.url == remote.url
+            && current.token == remote.token
+            && roster.devices.iter().filter(|d| d.id == remote.id).count() == 1,
+        VIEW_REQUIRED
+    );
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ViewGrant {
+    ok: bool,
+    session: Option<String>,
+    error: Option<String>,
+}
+
+impl ViewGrant {
+    fn approved(self) -> Result<String> {
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("暂停") || e.contains("接管"))
+        {
+            bail!("AI 输入已暂停，请等待用户交还控制权后重新截图。");
+        }
+        self.session
+            .filter(|key| self.ok && !key.trim().is_empty())
+            .context(VIEW_REQUIRED)
     }
-    bail!(
-        "未找到设备「{}」，请先使用 `lingkong-cli connect <识别码> <6位验证码>` 连接或切回 local",
-        target
-    )
+}
+
+async fn approved_session(
+    client: &Client,
+    opts: &GlobalOpts,
+    remote: &RemoteDevice,
+) -> Result<String> {
+    check_view_target(&load_roster()?, opts, remote)?;
+    let local_token = read_local_token().context(VIEW_REQUIRED)?;
+    let response = client
+        .post(format!("{LOCAL_DAEMON_BASE}/api/view-key"))
+        .timeout(Duration::from_secs(15))
+        .bearer_auth(local_token)
+        .json(&json!({"device": remote.id}))
+        .send()
+        .await
+        .context(VIEW_REQUIRED)?;
+    let status = response.status();
+    let key = response
+        .json::<ViewGrant>()
+        .await
+        .context(VIEW_REQUIRED)?
+        .approved()?;
+    anyhow::ensure!(status.is_success(), VIEW_REQUIRED);
+    check_view_target(&load_roster()?, opts, remote)?;
+    Ok(key)
+}
+
+fn contains_session(value: &Value, key: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(key),
+        Value::Array(items) => items.iter().any(|item| contains_session(item, key)),
+        Value::Object(map) => map.iter().any(|(name, v)| {
+            name == "lingkong_session" || name.contains(key) || contains_session(v, key)
+        }),
+        _ => false,
+    }
 }
 
 async fn call_cua_tool(
@@ -208,41 +332,51 @@ async fn call_cua_tool(
     tool_name: &str,
     arguments: Value,
 ) -> Result<Value> {
-    let (base, token, label) = resolve_endpoint(client, opts).await?;
+    let endpoint = resolve_endpoint(client, opts).await?;
+    let mut payload = json!({ "name": tool_name, "arguments": arguments });
+    if endpoint.id != "local" {
+        payload["lingkong_session"] =
+            Value::String(approved_session(client, opts, &endpoint).await?);
+    }
     let resp = client
-        .post(format!("{}/api/call", base))
-        .bearer_auth(&token)
+        .post(format!("{}/api/call", endpoint.url))
+        .bearer_auth(&endpoint.token)
         .header("X-LingKong-Caller", local_caller_name())
-        .json(&json!({ "name": tool_name, "arguments": arguments }))
+        .json(&payload)
         .send()
         .await
-        .with_context(|| format!("请求目标设备 [{}] ({}) 失败", label, base))?;
+        .with_context(|| format!("请求目标设备 [{}] 失败", endpoint.name))?;
 
     let status = resp.status();
     let val: Value = resp.json().await.context("解析返回 JSON 失败")?;
-    if !status.is_success() {
-        let msg = val
-            .get("error")
-            .and_then(Value::as_str)
+    if let Some(key) = payload["lingkong_session"].as_str() {
+        anyhow::ensure!(!contains_session(&val, key), "已拒绝包含会话凭据的响应。");
+    }
+    if !status.is_success() || val["ok"] == false || val["is_error"] == true {
+        let msg = val["error"]
+            .as_str()
+            .or_else(|| val["text"].as_str())
             .unwrap_or("请求被拒绝");
-        bail!("HTTP {} [{}]: {}", status.as_u16(), label, msg);
+        bail!("设备 [{}] 执行失败: {}", endpoint.name, msg);
     }
     Ok(val)
 }
 
 fn print_help() {
     println!(
-        r#"LingKong 灵控命令行工具 (v0.5.0)
+        r#"LingKong 灵控命令行工具 (v0.7.0)
 
 用法:
   lingkong-cli [全局选项] <子命令> [参数...]
 
 全局选项:
-  --code <识别码>        直接通过公网中继控制指定识别码设备（支持六位数字）
+  --code <识别码>        指定中继设备（支持六位数字），控制时须与 Desktop 观屏设备一致
   --pin <6位验证码>      配合 --code 使用的 6 位数字临时验证码（或长期密钥）
   --device <目标>        指定已保存的设备 ID/别名，或 local（本机）
   --relay <URL>          指定中继地址，省略时读取本机设置
   --json                 以纯 JSON 格式输出结果（便于脚本与 Agent 解析）
+
+远程操作前，请在灵控 Desktop 中打开目标设备的观屏并等待被控端同意。
 
 常用子命令:
   status                                  查看本机识别码、6位临时验证码、中继状态与当前目标
@@ -319,6 +453,7 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
 
@@ -335,14 +470,14 @@ async fn main() -> Result<()> {
                 .await?
                 .json()
                 .await?;
-            let roster = load_roster();
+            let roster = load_roster()?;
             if opts.json_out {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({ "local": info, "roster": roster }))?
                 );
             } else {
-                println!("LingKong 灵控 v0.5.0");
+                println!("LingKong 灵控 v0.7.0");
                 println!(
                     "  本机识别码   : {}",
                     info["device_id"].as_str().unwrap_or("-")
@@ -421,7 +556,7 @@ async fn main() -> Result<()> {
             }
             let ms = t0.elapsed().as_millis();
 
-            let mut roster = load_roster();
+            let mut roster = load_roster()?;
             roster.devices.retain(|d| d.id != code && d.url != url);
             roster.devices.push(RemoteDevice {
                 id: code.clone(),
@@ -448,7 +583,7 @@ async fn main() -> Result<()> {
             }
         }
         "devices" => {
-            let roster = load_roster();
+            let roster = load_roster()?;
             if opts.json_out {
                 println!("{}", serde_json::to_string_pretty(&roster)?);
             } else {
@@ -466,23 +601,15 @@ async fn main() -> Result<()> {
         }
         "use" => {
             let target = sub.first().context("请提供设备 ID、别名或 local")?;
-            let mut roster = load_roster();
+            let mut roster = load_roster()?;
             if target.eq_ignore_ascii_case("local") || target == "本机" {
                 roster.active_device_id = "local".into();
                 save_roster(&roster)?;
                 println!("已切换控制目标为: local (本机)");
             } else {
-                let norm = normalize_code(target);
-                let found = roster
-                    .devices
-                    .iter()
-                    .find(|d| {
-                        d.id.eq_ignore_ascii_case(target)
-                            || d.id.eq_ignore_ascii_case(&norm)
-                            || d.name.eq_ignore_ascii_case(target)
-                    })
-                    .cloned()
-                    .with_context(|| format!("未找到设备: {}", target))?;
+                let found = saved_target(&roster, Some(target))?
+                    .context("未找到设备")?
+                    .clone();
                 roster.active_device_id = found.id.clone();
                 save_roster(&roster)?;
                 println!("已切换控制目标为: {} ({})", found.name, found.id);
@@ -490,7 +617,7 @@ async fn main() -> Result<()> {
         }
         "remove" => {
             let target = sub.first().context("请提供要移除的设备 ID 或别名")?;
-            let mut roster = load_roster();
+            let mut roster = load_roster()?;
             let norm = normalize_code(target);
             roster.devices.retain(|d| {
                 !d.id.eq_ignore_ascii_case(target)
@@ -506,7 +633,12 @@ async fn main() -> Result<()> {
             println!("已移除设备: {}", target);
         }
         "ping" => {
-            let (base, token, label) = resolve_endpoint(&client, &opts).await?;
+            let RemoteDevice {
+                url: base,
+                token,
+                name: label,
+                ..
+            } = resolve_endpoint(&client, &opts).await?;
             let t0 = Instant::now();
             let resp = client
                 .get(format!("{}/api/health", base))
@@ -818,4 +950,89 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> (GlobalOpts, DeviceRoster) {
+        let id = "LK-123-456".to_string();
+        let remote = RemoteDevice {
+            id: id.clone(),
+            name: "workstation".into(),
+            url: "https://relay.invalid/relay/LK-123-456".into(),
+            token: "test-only".into(),
+            note: String::new(),
+        };
+        (
+            GlobalOpts {
+                code: None,
+                pin: None,
+                device: None,
+                relay: None,
+                json_out: false,
+            },
+            DeviceRoster {
+                active_device_id: id,
+                devices: vec![remote],
+            },
+        )
+    }
+
+    #[test]
+    fn cli_resolves_aliases_but_never_redirects_a_grant() {
+        let (mut opts, mut roster) = sample();
+        let original = roster.devices[0].clone();
+        assert!(saved_target(&roster, Some("local")).unwrap().is_none());
+        assert_eq!(
+            saved_target(&roster, Some("workstation"))
+                .unwrap()
+                .unwrap()
+                .id,
+            original.id
+        );
+        check_view_target(&roster, &opts, &original).unwrap();
+        roster.active_device_id = "local".into();
+        assert!(check_view_target(&roster, &opts, &original).is_err());
+
+        opts.code = Some("123456".into());
+        check_view_target(&roster, &opts, &original).unwrap();
+        let mut other = original.clone();
+        other.url = "https://other.invalid/relay/LK-123-456".into();
+        assert!(check_view_target(&roster, &opts, &other).is_err());
+        roster.devices[0].token = "changed".into();
+        assert!(check_view_target(&roster, &opts, &original).is_err());
+        roster.devices.clear();
+        assert!(check_view_target(&roster, &opts, &original).is_err());
+    }
+
+    #[test]
+    fn cli_refuses_missing_or_denied_sessions_and_rejects_echoes() {
+        let key = "example-grant";
+        let valid = ViewGrant {
+            ok: true,
+            session: Some(key.into()),
+            error: None,
+        };
+        assert_eq!(valid.approved().unwrap(), key);
+        for session in [None, Some(" ".into())] {
+            let grant = ViewGrant {
+                ok: true,
+                session,
+                error: None,
+            };
+            assert!(grant.approved().is_err());
+        }
+        let paused = ViewGrant {
+            ok: false,
+            session: Some(key.into()),
+            error: Some("AI 已暂停".into()),
+        };
+        let msg = paused.approved().unwrap_err().to_string();
+        assert!(msg.contains("暂停") && !msg.contains(key));
+        assert!(contains_session(&json!({"data":[{"text":key}]}), key));
+        assert!(contains_session(&json!({"lingkong_session":"other"}), key));
+        assert!(!contains_session(&json!({"text":"ok"}), key));
+    }
 }

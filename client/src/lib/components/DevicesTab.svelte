@@ -4,8 +4,12 @@
   import type { DeviceRoster, RemoteHostInfo } from "../types";
 
   let {
-    onPatchConfig,
+    onPatchConfig, current, locked, onPreview, onRemove,
   }: {
+    current: string;
+    locked: boolean;
+    onPreview: (device: string, follow: boolean) => void;
+    onRemove: (device: string) => void;
     onPatchConfig: (patch: Record<string, unknown>) => Promise<void> | void;
   } = $props();
 
@@ -69,6 +73,7 @@
   }
 
   async function connectByCodeAndPin() {
+    if (locked) return;
     const code = remoteCodeInput.trim();
     const pin = remotePinInput.trim();
     if (!code || !pin) {
@@ -88,23 +93,9 @@
     }
     if (addRes.roster) roster = addRes.roster;
     const newId = addRes.device_id as string;
-    const pRes = await api.manageDevices({ action: "ping", device_id: newId });
-    if (pRes.ok) {
-      pingMap[newId] = `在线 ${pRes.latency_ms}ms`;
-      statusMsg = `已连通并切换至远程设备 ${newId}（延迟 ${pRes.latency_ms}ms）`;
-      remoteCodeInput = "";
-      remotePinInput = "";
-      remoteNameInput = "";
-    } else if (pRes.status_code === 401) {
-      pingMap[newId] = "验证码错误 (401)";
-      statusMsg = "连接失败：6 位临时验证码不正确";
-    } else if (pRes.status_code === 503) {
-      pingMap[newId] = "对方离线 (503)";
-      statusMsg = "对方设备当前未在线或未启动灵控";
-    } else {
-      pingMap[newId] = "不可达";
-      statusMsg = "已添加设备，但暂时无法连通，请检查网络";
-    }
+    statusMsg = "配对成功，已切换 AI 目标并申请观屏。";
+    remoteCodeInput = remotePinInput = remoteNameInput = "";
+    onPreview(newId, true);
     setTimeout(() => (statusMsg = null), 3500);
   }
 
@@ -115,6 +106,7 @@
     if (res.ok && res.roster) {
       roster = res.roster;
       pairInput = "";
+      onPreview(res.device_id, true);
       statusMsg = "已通过配对串导入并切换设备！";
     } else {
       statusMsg = `导入失败：${res.error || "格式错误"}`;
@@ -124,12 +116,18 @@
 
   async function useDevice(deviceId: string) {
     const res = await api.manageDevices({ action: "use", device_id: deviceId });
-    if (res.ok && res.roster) roster = res.roster;
+    if (res.ok && res.roster) {
+      roster = res.roster;
+      onPreview(deviceId, true);
+    }
   }
 
   async function removeDevice(deviceId: string) {
     const res = await api.manageDevices({ action: "remove", device_id: deviceId });
-    if (res.ok && res.roster) roster = res.roster;
+    if (res.ok && res.roster) {
+      roster = res.roster;
+      onRemove(deviceId);
+    }
   }
 
   async function pingDevice(deviceId: string) {
@@ -234,7 +232,7 @@
       class="min-w-0 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/12 text-white placeholder:text-slate-500 text-xs font-mono focus:outline-none focus:border-[#FF6A1A]"
     />
     <input
-      type="text"
+      type="password" autocomplete="off"
       bind:value={remotePinInput}
       maxlength="38"
       placeholder="6 位数字验证码"
@@ -252,7 +250,7 @@
       class="min-w-0 flex-1 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/10 text-white placeholder:text-slate-500 text-xs"
     />
     <button
-      onclick={connectByCodeAndPin}
+      disabled={locked} onclick={connectByCodeAndPin}
       class="px-4 py-1.5 rounded bg-[#FF6A1A] hover:bg-[#FF7D33] text-white font-medium cursor-pointer shrink-0"
     >
       立即连接
@@ -267,7 +265,7 @@
 <!-- Section 3: Device Roster -->
 <div class="p-3.5 rounded-lg bg-[#1B2230] border border-white/8 space-y-2">
   <div class="flex items-center justify-between">
-    <span class="font-medium text-white">已连接设备列表（AI / CLI 统一路由）</span>
+    <span class="font-medium text-white">已配对设备</span>
     <button
       aria-expanded={showAdvanced}
       onclick={() => (showAdvanced = !showAdvanced)}
@@ -277,6 +275,9 @@
     </button>
   </div>
 
+  <p class="text-[11px] leading-relaxed text-slate-400">
+    {locked ? "接管期间已锁定当前设备。" : "观屏会固定画面。切换控制会同时更改 AI 和 CLI 的默认设备。"}
+  </p>
   <div class="space-y-1.5">
     <div class="flex items-center justify-between gap-2 p-2 rounded bg-[#11151E] border {roster.active_device_id === 'local' ? 'border-[#FF6A1A]/55' : 'border-white/6'}">
       <div>
@@ -286,7 +287,7 @@
       {#if roster.active_device_id === "local"}
         <span class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 text-[#FF9852] text-[10px] font-medium">当前目标</span>
       {:else}
-        <button onclick={() => useDevice("local")} class="px-2.5 py-1 rounded bg-white/8 hover:bg-white/16 text-white text-[10px] cursor-pointer">
+        <button disabled={locked} onclick={() => useDevice("local")} class="px-2.5 py-1 rounded bg-white/8 hover:bg-white/16 text-white text-[10px] cursor-pointer">
           切回本机
         </button>
       {/if}
@@ -300,17 +301,21 @@
             <div class="text-[10px] text-[#64748B] truncate font-mono">{dev.id}</div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
+            <button disabled={locked} onclick={() => onPreview(dev.id, false)}
+              class="rounded bg-[#245461] text-cyan-100 text-[11px] px-2 py-1 hover:bg-[#306C79]">
+              {current === dev.id ? "查看" : "观屏"}
+            </button>
             <button onclick={() => pingDevice(dev.id)} class="px-2 py-0.5 rounded bg-white/6 hover:bg-white/14 text-[#67E8F9] text-[10px] cursor-pointer">
               测速
             </button>
             {#if roster.active_device_id === dev.id}
               <span class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 text-[#FF9852] text-[10px] font-medium">当前目标</span>
             {:else}
-              <button onclick={() => useDevice(dev.id)} class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 hover:bg-[#FF6A1A]/35 text-[#FF9852] text-[10px] cursor-pointer">
+              <button disabled={locked} onclick={() => useDevice(dev.id)} class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 hover:bg-[#FF6A1A]/35 text-[#FF9852] text-[10px] cursor-pointer">
                 切换控制
               </button>
             {/if}
-            <button onclick={() => removeDevice(dev.id)} class="px-1 text-slate-400 hover:text-red-400 cursor-pointer">×</button>
+            <button disabled={locked} aria-label={"移除 " + dev.name} onclick={() => removeDevice(dev.id)} class="px-1 text-slate-400 hover:text-red-400 cursor-pointer">×</button>
           </div>
         </div>
         {#if pingMap[dev.id]}
@@ -322,6 +327,22 @@
 
   {#if showAdvanced}
     <div class="pt-2 border-t border-white/8 space-y-2 text-[11px]">
+      <label class="flex items-center justify-between cursor-pointer">
+        <span class="text-[#CBD5E1]">允许受信任局域网内的设备申请共享</span>
+        <input type="checkbox" checked={hostInfo.remote_access_enabled} class="accent-[#FF6A1A]"
+          onchange={async (e) => {
+            await onPatchConfig({ remote_access_enabled: e.currentTarget.checked });
+            await refreshAll();
+          }} />
+      </label>
+      {#if hostInfo.remote_access_enabled}
+        <button class="px-2.5 py-1.5 rounded bg-white/10 text-white hover:bg-white/15"
+          onclick={async () => {
+            await navigator.clipboard.writeText(hostInfo.pair_string);
+            statusMsg = "已复制含长期凭据的配对串，请仅私下发给可信设备。";
+          }}>复制本机局域网配对串（含密钥）</button>
+        <p class="text-amber-200">局域网直连使用 HTTP，请只在可信隔离网络中使用。</p>
+      {/if}
       <label class="flex items-center gap-2">
         <span class="text-[#8C97A8] shrink-0">中继地址</span>
         <input
@@ -346,12 +367,12 @@
       </label>
       <div class="flex gap-1.5">
         <input
-          type="text"
+          type="password" autocomplete="off"
           bind:value={pairInput}
           placeholder="或粘贴完整配对串 lingkong://..."
           class="min-w-0 flex-1 px-2 py-1 rounded bg-[#0E121B] border border-white/10 text-white"
         />
-        <button onclick={importByPairString} class="px-2.5 py-1 rounded bg-white/10 text-white cursor-pointer">
+        <button disabled={locked} onclick={importByPairString} class="px-2.5 py-1 rounded bg-white/10 text-white cursor-pointer">
           导入
         </button>
       </div>

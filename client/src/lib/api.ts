@@ -31,6 +31,12 @@ async function authFetch(path: string, init: RequestInit = {}) {
 }
 
 export const api = {
+  aiFocus: () => authFetch("/api/ai-focus"),
+  view: (payload: Record<string, unknown>) => authFetch("/api/view", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    cache: "no-store",
+  }),
   health: () => authFetch("/api/health"),
   monitors: () => authFetch("/api/monitors"),
   callTool: (name: string, args: Record<string, unknown> = {}) =>

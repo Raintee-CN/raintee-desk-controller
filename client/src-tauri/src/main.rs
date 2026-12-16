@@ -98,13 +98,19 @@ fn main() {
     let state_for_setup = state.clone();
     let token_for_setup = auth_token.clone();
 
+    use server::share::{share_decide, share_notice};
     tauri::Builder::default()
         .manage(AuthTokenState(auth_token))
-        .invoke_handler(tauri::generate_handler![get_daemon_auth])
+        .invoke_handler(tauri::generate_handler![
+            get_daemon_auth,
+            share_notice,
+            share_decide
+        ])
         .setup(move |app| {
             let handle = app.handle().clone();
 
             if let Some(main_win) = app.get_webview_window("main") {
+                let _ = win_overlay::set_overlay_capture_visibility(&main_win, true);
                 if start_background {
                     let _ = main_win.hide();
                 }
@@ -112,6 +118,7 @@ fn main() {
                 main_win.on_window_event(move |ev| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                         api.prevent_close();
+                        let _ = main_clone.emit_to("main", "viewer-closed", ());
                         let _ = main_clone.hide();
                     }
                 });
@@ -134,6 +141,31 @@ fn main() {
             .build()?;
 
             let _ = win_overlay::configure_overlay_window(&overlay_win, true);
+
+            let notice = WebviewWindowBuilder::new(
+                app,
+                server::share::NOTICE,
+                WebviewUrl::App("index.html?view=share".into()),
+            )
+            .title("灵控 · 桌面共享")
+            .inner_size(416.0, 148.0)
+            .resizable(false)
+            .minimizable(false)
+            .maximizable(false)
+            .always_on_top(true)
+            .focused(false)
+            .visible(false)
+            .build()?;
+            let _ = win_overlay::set_overlay_capture_visibility(&notice, true);
+            let notice_app = handle.clone();
+            notice.on_window_event(move |ev| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
+                    api.prevent_close();
+                    if let Some(ctx) = notice_app.try_state::<server::ServerCtx>() {
+                        server::share::end(&ctx, "已关闭桌面共享");
+                    }
+                }
+            });
 
             let show_item = MenuItem::with_id(
                 app,
@@ -176,12 +208,26 @@ fn main() {
                         }
                     }
                     "run_demo" => {
+                        let Some(ctx) = app_h.try_state::<server::ServerCtx>() else {
+                            return;
+                        };
+                        let Ok(guard) = ctx.host.operation.clone().try_lock_owned() else {
+                            return;
+                        };
+                        if ctx.host.session.lock().is_some() {
+                            return;
+                        }
                         let st = st_tray.clone();
                         tauri::async_runtime::spawn(async move {
+                            let _guard = guard;
                             let _ = demo::run_live_demo_choreography(st).await;
                         });
                     }
                     "stop_takeover" => {
+                        if let Some(ctx) = app_h.try_state::<server::ServerCtx>() {
+                            server::share::end(&ctx, "已从托盘终止桌面共享");
+                        }
+                        st_tray.cancel_inputs();
                         st_tray.set_session_mode(
                             false,
                             TakeoverMode::Idle,
@@ -213,7 +259,17 @@ fn main() {
             let mut rx = state_for_setup.events_tx.subscribe();
             let emitter_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    };
+                    if matches!(ev, lingkong_core::state::HudEvent::GuardTriggered { .. }) {
+                        if let Some(ctx) = emitter_handle.try_state::<server::ServerCtx>() {
+                            server::share::end(&ctx, "本机用户已中止共享");
+                        }
+                    }
                     let _ = emitter_handle.emit("hud-event", &ev);
                 }
             });

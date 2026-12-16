@@ -215,6 +215,7 @@ pub struct LingKongState {
     pub events_tx: broadcast::Sender<HudEvent>,
     pub recorder: FlightRecorder,
     pub synthetic_busy: AtomicBool,
+    pub input_epoch: tokio::sync::watch::Sender<u64>,
     // Lock-free atomics for zero-overhead Win32 low-level hook hot path
     active_atomic: AtomicBool,
     mode_atomic: AtomicU8,
@@ -274,6 +275,7 @@ impl LingKongState {
             events_tx,
             recorder: FlightRecorder::new(flights_dir, max_flights),
             synthetic_busy: AtomicBool::new(false),
+            input_epoch: tokio::sync::watch::channel(0).0,
             active_atomic: AtomicBool::new(false),
             mode_atomic: AtomicU8::new(TakeoverMode::Idle.to_u8()),
             human_yield_atomic: AtomicBool::new(yield_en),
@@ -467,7 +469,12 @@ impl LingKongState {
         Ok(s.session_id)
     }
 
+    pub fn cancel_inputs(&self) {
+        self.input_epoch.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub fn trigger_guard(&self, mode: TakeoverMode, reason: impl Into<String>) {
+        self.cancel_inputs();
         let reason_str = reason.into();
         let active = matches!(mode, TakeoverMode::Yielded | TakeoverMode::Blocked);
         let snap = self.set_session_mode(active, mode, Some(reason_str.clone()), false);

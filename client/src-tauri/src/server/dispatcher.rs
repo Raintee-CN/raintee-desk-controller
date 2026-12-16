@@ -4,14 +4,14 @@ use tauri::Manager;
 use uuid::Uuid;
 
 use lingkong_core::{
-    capture::{ScreenshotOptions, capture_annotated_sync},
+    capture::{ScreenshotOptions, capture_annotated_sync, capture_shared_ai_sync},
     dpi::{CoordSpace, monitor_index_for_point, resolve_coordinates},
     input::{
         MouseButtonKind, click_mouse, drag_mouse, move_mouse, scroll_mouse, send_hotkey,
         type_unicode_text,
     },
     state::{PrivacyRule, TakeoverMode},
-    window_mgr::{check_point_privacy_blocked, control_window, list_windows},
+    window_mgr::{check_point_privacy_blocked, check_shared_input, control_window, list_windows},
 };
 
 use super::{CallerContext, ServerCtx};
@@ -69,6 +69,113 @@ fn format_caption(caller: &CallerContext, raw: String) -> String {
 }
 
 pub async fn execute_tool(
+    ctx: &ServerCtx,
+    caller: &CallerContext,
+    name: &str,
+    args: Value,
+    key: Option<&str>,
+) -> ToolDispatchResponse {
+    let action = args["action"].as_str().unwrap_or("status");
+    if !caller.is_remote && name == "cua_session_control" && action == "stop" {
+        super::share::end(ctx, "本机已停止桌面共享");
+        ctx.state.cancel_inputs();
+    }
+    let Ok(operation) = ctx.host.operation.clone().try_lock_owned() else {
+        return ToolDispatchResponse::err("当前操作尚未结束，请等待控制权确认");
+    };
+    let mut interrupt = ctx.state.input_epoch.subscribe();
+    {
+        let mut slot = ctx.host.session.lock();
+        if caller.is_remote {
+            let Some(session) = slot.as_mut() else {
+                return ToolDispatchResponse::err("请先在主控端申请观屏并由被控端授权");
+            };
+            if let Err(reason) = session.allow_ai(key, name, &args) {
+                return ToolDispatchResponse::err(reason);
+            }
+            if matches!(
+                ctx.state.mode_fast(),
+                TakeoverMode::Blocked | TakeoverMode::Yielded
+            ) {
+                return ToolDispatchResponse::err("本机已中止操作，请重新确认共享");
+            }
+            if name == "cua_session_control" && matches!(action, "stop" | "pause") {
+                session.needs_screenshot = true;
+                session.transition(super::share::Phase::Paused, "AI 已停止操作，等待主控端恢复");
+                super::share::reset_ai(ctx);
+                ctx.state.set_session_mode(
+                    true,
+                    TakeoverMode::Thinking,
+                    Some(session.activity.into()),
+                    false,
+                );
+                return ToolDispatchResponse::success(session.activity, json!({"mode":"paused"}));
+            }
+            session.activity = match name {
+                "cua_screenshot" => "AI 正在查看桌面",
+                "cua_keyboard_action" => "AI 正在使用键盘",
+                "cua_mouse_action" | "cua_click_element" => match action {
+                    "drag" => "AI 正在拖动",
+                    "scroll" => "AI 正在滚动",
+                    "move" => "AI 正在移动鼠标",
+                    _ => "AI 正在点击",
+                },
+                "cua_window_manage" => "AI 正在查看窗口",
+                _ => "AI 已连接",
+            };
+        } else if slot.is_some()
+            && !(name == "cua_session_control" && matches!(action, "status" | "show_console"))
+        {
+            return ToolDispatchResponse::err("桌面共享中，请先在本机停止共享");
+        }
+    }
+    // Blocking screen captures cannot be interrupted safely. Keep their lock
+    // until all writes to the AI coordinate transform have completed.
+    let result = if name == "cua_screenshot" {
+        let (cx, who) = (ctx.clone(), caller.clone());
+        match tokio::spawn(async move {
+            let _operation = operation;
+            dispatch(&cx, &who, "cua_screenshot", args).await
+        })
+        .await
+        {
+            Ok(value) => value,
+            Err(_) => return ToolDispatchResponse::err("截图任务中止"),
+        }
+    } else {
+        let _operation = operation;
+        tokio::select! {
+            biased;
+            _=interrupt.changed()=>return ToolDispatchResponse::err("控制权已变更，操作已取消"),
+            result=dispatch(ctx,caller,name,args)=>result,
+        }
+    };
+    if caller.is_remote {
+        let mut slot = ctx.host.session.lock();
+        let Some(session) = slot.as_mut().filter(|s| {
+            Some(s.ai_key) == key.and_then(|k| Uuid::parse_str(k).ok())
+                && !s.expired(std::time::Instant::now())
+        }) else {
+            return ToolDispatchResponse::err("共享已变更，旧请求已失效");
+        };
+        if result.ok && name == "cua_screenshot" {
+            session.needs_screenshot = false;
+        }
+    }
+    result
+}
+
+pub(super) async fn dispatch(
+    ctx: &ServerCtx,
+    caller: &CallerContext,
+    name: &str,
+    args: Value,
+) -> ToolDispatchResponse {
+    lingkong_core::input::with_shared_input(caller.is_remote, run_tool(ctx, caller, name, args))
+        .await
+}
+
+async fn run_tool(
     ctx: &ServerCtx,
     caller: &CallerContext,
     name: &str,
@@ -154,7 +261,8 @@ pub async fn execute_tool(
                 other => return ToolDispatchResponse::err(format!("未知会话动作: {}", other)),
             };
 
-            if state.config.read().flight_recorder_enabled
+            if !caller.is_remote
+                && state.config.read().flight_recorder_enabled
                 && !matches!(action, "status" | "show_console")
             {
                 let _ = state.recorder.append_event(
@@ -170,7 +278,11 @@ pub async fn execute_tool(
                     "会话状态已切换为 {:?} (active={})：{}",
                     snap.mode, snap.active, snap.status_text
                 ),
-                serde_json::to_value(&snap).unwrap_or_default(),
+                if caller.is_remote {
+                    json!({"active":snap.active,"mode":snap.mode})
+                } else {
+                    serde_json::to_value(&snap).unwrap_or_default()
+                },
             )
         }
 
@@ -189,8 +301,13 @@ pub async fn execute_tool(
 
             let st_clone = state.clone();
             let opts_clone = opts.clone();
+            let shared = caller.is_remote;
             match tokio::task::spawn_blocking(move || {
-                capture_annotated_sync(&st_clone, &opts_clone)
+                if shared {
+                    capture_shared_ai_sync(&st_clone, &opts_clone)
+                } else {
+                    capture_annotated_sync(&st_clone, &opts_clone)
+                }
             })
             .await
             {
@@ -207,9 +324,9 @@ pub async fn execute_tool(
                         "cursor_screen": [res.cursor_x, res.cursor_y],
                         "overlay": opts.overlay,
                         "is_region_crop": opts.region.is_some(),
-                        "redacted_windows": res.redacted_windows,
+                        "redacted_windows": if shared {json!(res.redacted_windows.len())}else{json!(res.redacted_windows)},
                         "som_elements": res.som_elements,
-                        "saved_frame_path": res.saved_frame_path,
+                        "saved_frame_path": if shared {None} else {res.saved_frame_path},
                     });
                     let summary = format!(
                         "已完成显示器 #{} {}截图（{} {}x{}，体积 {:.1} KB，区域原点 ({}, {})，AI 光标位于 ({}, {})，SoM 元素 {} 个，隐私打码 {} 个）。",
@@ -273,6 +390,14 @@ pub async fn execute_tool(
                 _ => None,
             };
 
+            if caller.is_remote && resolved_xy.is_none() {
+                return ToolDispatchResponse::err("共享操作需要明确的目标坐标");
+            }
+            if caller.is_remote {
+                if let Err(e) = check_shared_input(&state.privacy_rules.read(), resolved_xy) {
+                    return ToolDispatchResponse::err(e.to_string());
+                }
+            }
             if let Some((px, py)) = resolved_xy {
                 let target_mon = monitor_index_for_point(px, py);
                 sync_overlay_monitor(ctx, target_mon);
@@ -282,6 +407,9 @@ pub async fn execute_tool(
                 if let Some(blocked) =
                     check_point_privacy_blocked(px, py, &rules, cfg.privacy_shield_enabled)
                 {
+                    if caller.is_remote {
+                        return ToolDispatchResponse::err("目标受保护");
+                    }
                     return ToolDispatchResponse::err(format!(
                         "安全护栏拦截：目标坐标 ({}, {}) 位于受隐私护盾保护的窗口「{}」(匹配规则: {}) 内，禁止操作！",
                         px, py, blocked.title, blocked.matched_rule
@@ -353,6 +481,13 @@ pub async fn execute_tool(
                             format!("🤖 拖拽 ({}, {}) → ({}, {})", sx, sy, ex, ey)
                         }),
                     );
+                    if caller.is_remote {
+                        if let Err(e) =
+                            check_shared_input(&state.privacy_rules.read(), Some((ex, ey)))
+                        {
+                            return ToolDispatchResponse::err(e.to_string());
+                        }
+                    }
                     if let Err(e) = drag_mouse(state, sx, sy, ex, ey).await {
                         return ToolDispatchResponse::err(e.to_string());
                     }
@@ -383,11 +518,11 @@ pub async fn execute_tool(
                 other => return ToolDispatchResponse::err(format!("不支持的鼠标动作: {}", other)),
             };
 
-            if state.config.read().flight_recorder_enabled {
+            if !caller.is_remote && state.config.read().flight_recorder_enabled {
                 let _ = state.recorder.append_event(
                     &session_id,
                     "mouse_action",
-                    json!({ "action": action, "cursor": [res_pt.0, res_pt.1], "raw_args": args }),
+                    json!({ "action": action, "cursor": [res_pt.0, res_pt.1] }),
                     None,
                 );
             }
@@ -426,6 +561,14 @@ pub async fn execute_tool(
                 Err(e) => return ToolDispatchResponse::err(e.to_string()),
             };
 
+            if caller.is_remote {
+                if let Err(e) = check_shared_input(
+                    &state.privacy_rules.read(),
+                    Some((el.center_x, el.center_y)),
+                ) {
+                    return ToolDispatchResponse::err(e.to_string());
+                }
+            }
             let target_mon = monitor_index_for_point(el.center_x, el.center_y);
             sync_overlay_monitor(ctx, target_mon);
 
@@ -446,7 +589,7 @@ pub async fn execute_tool(
                 return ToolDispatchResponse::err(e.to_string());
             }
 
-            if state.config.read().flight_recorder_enabled {
+            if !caller.is_remote && state.config.read().flight_recorder_enabled {
                 let _ = state.recorder.append_event(
                     &session_id,
                     "click_som_element",
@@ -466,6 +609,11 @@ pub async fn execute_tool(
 
         "cua_keyboard_action" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("type");
+            if caller.is_remote {
+                if let Err(e) = check_shared_input(&state.privacy_rules.read(), None) {
+                    return ToolDispatchResponse::err(e.to_string());
+                }
+            }
             let session_id = match state.ensure_controllable("🟠 灵控正在执行键盘输入…")
             {
                 Ok(id) => id,
@@ -484,11 +632,11 @@ pub async fn execute_tool(
                     if let Err(e) = type_unicode_text(state, text).await {
                         return ToolDispatchResponse::err(e.to_string());
                     }
-                    if state.config.read().flight_recorder_enabled {
+                    if !caller.is_remote && state.config.read().flight_recorder_enabled {
                         let _ = state.recorder.append_event(
                             &session_id,
                             "keyboard_type",
-                            json!({ "char_len": text.chars().count(), "preview": text.chars().take(32).collect::<String>() }),
+                            json!({ "char_len": text.chars().count() }),
                             None,
                         );
                     }
@@ -513,12 +661,15 @@ pub async fn execute_tool(
                     }
                     match send_hotkey(state, &keys).await {
                         Ok(combo) => {
-                            state.record_action_caption(format!("⌨ 发送快捷键 {}", combo));
-                            if state.config.read().flight_recorder_enabled {
+                            state.record_action_caption(format!(
+                                "⌨ 发送快捷键（{} 个键）",
+                                keys.len()
+                            ));
+                            if !caller.is_remote && state.config.read().flight_recorder_enabled {
                                 let _ = state.recorder.append_event(
                                     &session_id,
                                     "keyboard_hotkey",
-                                    json!({ "combo": combo }),
+                                    json!({ "key_count": keys.len() }),
                                     None,
                                 );
                             }
@@ -538,10 +689,22 @@ pub async fn execute_tool(
             let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
             let rules = state.privacy_rules.read().clone();
             if action == "list" {
-                let wins = list_windows(&rules);
+                let mut wins = list_windows(&rules);
+                if caller.is_remote {
+                    wins.retain(|w| {
+                        w.pid != std::process::id()
+                            && !w.is_privacy_protected
+                            && !w.process_name.is_empty()
+                    });
+                }
                 return ToolDispatchResponse::success(
                     format!("当前共有 {} 个可见桌面窗口", wins.len()),
                     json!({ "windows": wins }),
+                );
+            }
+            if caller.is_remote {
+                return ToolDispatchResponse::err(
+                    "共享模式仅允许列出未受保护的窗口，请使用画面交互",
                 );
             }
             let query = args.get("query").and_then(Value::as_str).unwrap_or("");

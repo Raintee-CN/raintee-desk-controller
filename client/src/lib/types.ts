@@ -44,9 +44,6 @@ export interface RemoteHostInfo {
 export interface RemoteDevice {
   id: string;
   name: string;
-  url: string;
-  token: string;
-  note: string;
 }
 
 export interface DeviceRoster {

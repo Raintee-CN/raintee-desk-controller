@@ -373,6 +373,25 @@ pub fn draw_som_elements(
     }
 }
 
+pub(crate) fn draw_pointer(img: &mut RgbaImage, cx: i32, cy: i32) {
+    for py in 0..20 {
+        for px in 0..15 {
+            let in_main = px <= (py * 13) / 19 && py <= 15 + (px / 3);
+            let notch = py > 13 && px > 5 && (py - 13) > (12 - px);
+            if in_main && !notch {
+                let is_border =
+                    px == 0 || px == (py * 13) / 19 || py == 15 + (px / 3) || (py == 13 && px > 5);
+                if is_border {
+                    blend_pixel(img, cx + px, cy + py, 255, 255, 255, 255);
+                    blend_pixel(img, cx + px + 1, cy + py + 1, 18, 12, 10, 190);
+                } else {
+                    blend_pixel(img, cx + px, cy + py, 255, 107, 26, 255);
+                }
+            }
+        }
+    }
+}
+
 pub fn draw_custom_ai_cursor(
     img: &mut RgbaImage,
     cursor_phys_x: i32,
@@ -425,22 +444,7 @@ pub fn draw_custom_ai_cursor(
         }
     }
 
-    for py in 0..20 {
-        for px in 0..15 {
-            let in_main = px <= (py * 13) / 19 && py <= 15 + (px / 3);
-            let notch = py > 13 && px > 5 && (py - 13) > (12 - px);
-            if in_main && !notch {
-                let is_border =
-                    px == 0 || px == (py * 13) / 19 || py == 15 + (px / 3) || (py == 13 && px > 5);
-                if is_border {
-                    blend_pixel(img, cx + px, cy + py, 255, 255, 255, 255);
-                    blend_pixel(img, cx + px + 1, cy + py + 1, 18, 12, 10, 190);
-                } else {
-                    blend_pixel(img, cx + px, cy + py, 255, 107, 26, 255);
-                }
-            }
-        }
-    }
+    draw_pointer(img, cx, cy);
 
     let label = format!("AI({}, {})", cursor_phys_x, cursor_phys_y);
     let badge_x = if cx + 145 < img.width() as i32 {

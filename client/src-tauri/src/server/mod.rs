@@ -1,5 +1,9 @@
 pub mod dispatcher;
+mod focus;
 pub mod mcp_schema;
+pub mod share;
+mod sharing_api;
+mod viewer;
 
 use axum::{
     Extension, Json, Router,
@@ -36,6 +40,8 @@ pub struct ServerCtx {
     pub state: Arc<LingKongState>,
     pub app: AppHandle,
     pub auth_token: Arc<String>,
+    pub host: Arc<share::Host>,
+    pub viewer: Arc<viewer::Viewer>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +64,7 @@ pub struct ToolCallEnvelope {
     pub name: String,
     #[serde(default)]
     pub arguments: Value,
+    pub lingkong_session: Option<String>,
 }
 
 async fn require_bearer_auth(
@@ -137,14 +144,22 @@ async fn api_ping(State(ctx): State<ServerCtx>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "service": "lingkong",
-        "version": "0.3.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "device_name": cfg.device_name,
         "remote_access_enabled": cfg.remote_access_enabled,
         "remote_read_only": cfg.remote_read_only,
     }))
 }
 
-async fn api_health(State(ctx): State<ServerCtx>) -> impl IntoResponse {
+async fn api_health(
+    State(ctx): State<ServerCtx>,
+    Extension(caller): Extension<CallerContext>,
+) -> impl IntoResponse {
+    if caller.is_remote {
+        return Json(
+            json!({"status":"ok","service":"lingkong","version":env!("CARGO_PKG_VERSION")}),
+        );
+    }
     let mcp_exe_path = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|dir| dir.join("lingkong-mcp.exe")))
@@ -154,7 +169,7 @@ async fn api_health(State(ctx): State<ServerCtx>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "service": "lingkong",
-        "version": "0.3.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "mcp_exe_path": mcp_exe_path,
         "snapshot": ctx.state.snapshot(),
     }))
@@ -169,7 +184,14 @@ async fn api_tool_call(
     Extension(caller): Extension<CallerContext>,
     Json(req): Json<ToolCallEnvelope>,
 ) -> impl IntoResponse {
-    let resp = execute_tool(&ctx, &caller, &req.name, req.arguments).await;
+    let resp = execute_tool(
+        &ctx,
+        &caller,
+        &req.name,
+        req.arguments,
+        req.lingkong_session.as_deref(),
+    )
+    .await;
     Json(resp)
 }
 
@@ -205,6 +227,13 @@ async fn api_update_config(
             .into_response();
     }
     {
+        if patch.remote_access_enabled == Some(false)
+            || patch.relay_enabled == Some(false)
+            || patch.relay_url.is_some()
+            || patch.remote_read_only.is_some()
+        {
+            share::end(&ctx, "共享设置已更新，请重新授权");
+        }
         let mut cfg = ctx.state.config.write();
         if let Some(v) = patch.glow_intensity {
             cfg.glow_intensity = v.clamp(0.15, 1.0);
@@ -318,6 +347,7 @@ async fn api_remote_reset_token(
         )
             .into_response();
     }
+    share::end(&ctx, "远程密钥已重置");
     ctx.state.config.write().remote_token = generate_remote_token();
     ctx.state.persist_settings();
     Json(build_remote_info_json(&ctx)).into_response()
@@ -334,6 +364,7 @@ async fn api_remote_refresh_pin(
         )
             .into_response();
     }
+    share::end(&ctx, "临时验证码已更新");
     let _ = ctx.state.refresh_temp_pin();
     let snap = ctx.state.snapshot();
     let _ = ctx
@@ -341,6 +372,11 @@ async fn api_remote_refresh_pin(
         .events_tx
         .send(HudEvent::SessionChanged { snapshot: snap });
     Json(build_remote_info_json(&ctx)).into_response()
+}
+
+fn public_roster(r: &lingkong_core::config::DeviceRoster) -> Value {
+    json!({"active_device_id":r.active_device_id,
+        "devices":r.devices.iter().map(|d|json!({"id":d.id,"name":d.name})).collect::<Vec<_>>()})
 }
 
 async fn api_list_devices(Extension(caller): Extension<CallerContext>) -> impl IntoResponse {
@@ -352,7 +388,7 @@ async fn api_list_devices(Extension(caller): Extension<CallerContext>) -> impl I
             .into_response();
     }
     let roster = load_device_roster();
-    Json(json!({ "ok": true, "roster": roster })).into_response()
+    Json(json!({ "ok": true, "roster": public_roster(&roster) })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -442,6 +478,36 @@ async fn api_manage_devices(
                 .or(default_id)
                 .unwrap_or_else(|| format!("dev-{}", &Uuid::new_v4().simple().to_string()[..8]));
 
+            if !viewer::valid_url(&url)
+                || id.eq_ignore_ascii_case("local")
+                || id == "本机"
+                || id == token
+                || token.is_empty()
+            {
+                return Json(json!({"ok":false,"error":"请检查设备地址、ID 和配对凭据"}))
+                    .into_response();
+            }
+            if req.action == "connect" {
+                let test = ctx
+                    .viewer
+                    .client
+                    .get(format!("{}/api/health", url.trim_end_matches('/')))
+                    .bearer_auth(&token)
+                    .send()
+                    .await;
+                let Ok(resp) = test else {
+                    return Json(json!({"ok":false,"error":"无法连接被控端"})).into_response();
+                };
+                if !resp.status().is_success()
+                    || resp.json::<Value>().await.unwrap_or_default()["service"] != "lingkong"
+                {
+                    return Json(
+                        json!({"ok":false,"error":"设备验证失败，请检查验证码、权限及设备状态"}),
+                    )
+                    .into_response();
+                }
+                roster = load_device_roster();
+            }
             roster.devices.retain(|d| d.id != id && d.url != url);
             roster.devices.push(RemoteDevice {
                 id: id.clone(),
@@ -453,8 +519,11 @@ async fn api_manage_devices(
             if req.action == "connect" || req.set_active.unwrap_or(false) {
                 roster.active_device_id = id.clone();
             }
-            let _ = save_device_roster(&roster);
-            Json(json!({ "ok": true, "device_id": id, "roster": roster })).into_response()
+            if save_device_roster(&roster).is_err() {
+                return Json(json!({"ok":false,"error":"无法保存设备列表"})).into_response();
+            }
+            Json(json!({ "ok": true, "device_id": id, "roster": public_roster(&roster) }))
+                .into_response()
         }
         "remove" => {
             let target = req.device_id.unwrap_or_default();
@@ -464,8 +533,10 @@ async fn api_manage_devices(
             if roster.active_device_id == target {
                 roster.active_device_id = "local".into();
             }
-            let _ = save_device_roster(&roster);
-            Json(json!({ "ok": true, "roster": roster })).into_response()
+            if save_device_roster(&roster).is_err() {
+                return Json(json!({"ok":false,"error":"无法保存设备列表"})).into_response();
+            }
+            Json(json!({ "ok": true, "roster": public_roster(&roster) })).into_response()
         }
         "use" => {
             let target = req.device_id.unwrap_or_else(|| "local".into());
@@ -474,19 +545,17 @@ async fn api_manage_devices(
                     .into_response();
             }
             roster.active_device_id = target;
-            let _ = save_device_roster(&roster);
-            Json(json!({ "ok": true, "roster": roster })).into_response()
+            if save_device_roster(&roster).is_err() {
+                return Json(json!({"ok":false,"error":"无法保存设备列表"})).into_response();
+            }
+            Json(json!({ "ok": true, "roster": public_roster(&roster) })).into_response()
         }
         "ping" => {
             let target_id = req.device_id.unwrap_or_default();
             let Some(dev) = roster.devices.iter().find(|d| d.id == target_id).cloned() else {
                 return Json(json!({ "ok": false, "error": "未找到目标设备" })).into_response();
             };
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(3))
-                .no_proxy()
-                .build()
-                .unwrap();
+            let client = &ctx.viewer.client;
             let t0 = Instant::now();
             match client
                 .get(format!("{}/api/health", dev.url))
@@ -497,18 +566,18 @@ async fn api_manage_devices(
                 Ok(resp) => {
                     let ms = t0.elapsed().as_millis();
                     let status = resp.status().as_u16();
-                    let body: Value = resp.json().await.unwrap_or_default();
+
                     Json(json!({
                         "ok": status == 200,
                         "status_code": status,
                         "latency_ms": ms,
-                        "detail": body,
+
                     }))
                     .into_response()
                 }
-                Err(e) => Json(json!({
+                Err(_) => Json(json!({
                     "ok": false,
-                    "error": format!("连接失败: {}", e)
+                    "error": "无法连接被控端"
                 }))
                 .into_response(),
             }
@@ -519,12 +588,29 @@ async fn api_manage_devices(
     }
 }
 
-async fn api_run_demo(State(ctx): State<ServerCtx>) -> impl IntoResponse {
+async fn api_run_demo(
+    State(ctx): State<ServerCtx>,
+    Extension(caller): Extension<CallerContext>,
+) -> impl IntoResponse {
+    if caller.is_remote || ctx.host.session.lock().is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"共享中不能演练"})),
+        )
+            .into_response();
+    }
+    let Ok(guard) = ctx.host.operation.clone().try_lock_owned() else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if ctx.host.session.lock().is_some() {
+        return StatusCode::CONFLICT.into_response();
+    }
     let st = ctx.state.clone();
     tokio::spawn(async move {
+        let _guard = guard;
         let _ = run_live_demo_choreography(st).await;
     });
-    Json(json!({ "ok": true, "message": "演练序列已启动" }))
+    Json(json!({ "ok": true, "message": "演练序列已启动" })).into_response()
 }
 
 async fn api_shutdown(
@@ -602,7 +688,7 @@ async fn mcp_http_handler(
             },
             "serverInfo": {
                 "name": "lingkong",
-                "version": "0.3.0"
+                "version": env!("CARGO_PKG_VERSION")
             }
         }),
         "ping" => json!({}),
@@ -613,7 +699,14 @@ async fn mcp_http_handler(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            let res = execute_tool(&ctx, &caller, t_name, t_args).await;
+            let res = execute_tool(
+                &ctx,
+                &caller,
+                t_name,
+                t_args,
+                rpc["lingkong_session"].as_str(),
+            )
+            .await;
             let mut content = vec![json!({
                 "type": "text",
                 "text": format!("{}\n{}", res.text, serde_json::to_string_pretty(&res.data).unwrap_or_default())
@@ -658,7 +751,11 @@ pub fn spawn_http_daemon(
         state,
         app,
         auth_token,
+        host: Arc::default(),
+        viewer: Arc::new(viewer::Viewer::new()),
     };
+    ctx.app.manage(ctx.clone());
+    share::watchdog(ctx.clone());
 
     let allowed_origins = [
         HeaderValue::from_static("http://tauri.localhost"),
@@ -679,6 +776,10 @@ pub fn spawn_http_daemon(
     tauri::async_runtime::spawn(async move {
         let protected = Router::new()
             .route("/api/health", get(api_health))
+            .route("/api/ai-focus", get(focus::recent).post(focus::report))
+            .route("/api/view", post(viewer::proxy))
+            .route("/api/view-key", post(viewer::key))
+            .route("/api/share", post(sharing_api::receive))
             .route("/api/monitors", get(api_monitors))
             .route("/api/tools", get(api_tools_schema))
             .route("/api/call", post(api_tool_call))

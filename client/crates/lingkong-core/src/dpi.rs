@@ -90,6 +90,26 @@ pub fn get_virtual_desktop_bounds() -> VirtualDesktopBounds {
 }
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
+    let mut monitors = enumerate_monitors()?;
+    if monitors.is_empty() {
+        let vb = get_virtual_desktop_bounds();
+        monitors.push(MonitorInfo {
+            index: 0,
+            name: "Primary".into(),
+            x: vb.x,
+            y: vb.y,
+            width: vb.width as u32,
+            height: vb.height as u32,
+            is_primary: true,
+            dpi_x: 96,
+            scale_factor: 1.0,
+        });
+    }
+    Ok(monitors)
+}
+
+/// Preview must never substitute the full virtual desktop for a missing display.
+pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>> {
     let mut monitors: Vec<MonitorInfo> = Vec::new();
 
     unsafe extern "system" fn enum_proc(
@@ -131,33 +151,25 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
                 dpi_x,
                 scale_factor: (dpi_x as f64) / 96.0,
             });
+        } else {
+            // An incomplete list would renumber the user's selected display.
+            return BOOL(0);
         }
         BOOL(1)
     }
 
     unsafe {
         let ptr = &mut monitors as *mut Vec<MonitorInfo>;
-        let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_proc), LPARAM(ptr as isize));
+        if !EnumDisplayMonitors(HDC::default(), None, Some(enum_proc), LPARAM(ptr as isize))
+            .as_bool()
+        {
+            anyhow::bail!("无法确认显示器列表，请重新选择显示器");
+        }
     }
 
     monitors.sort_by_key(|m| (!m.is_primary, m.x, m.y));
     for (idx, m) in monitors.iter_mut().enumerate() {
         m.index = idx;
-    }
-
-    if monitors.is_empty() {
-        let vb = get_virtual_desktop_bounds();
-        monitors.push(MonitorInfo {
-            index: 0,
-            name: "Primary".into(),
-            x: vb.x,
-            y: vb.y,
-            width: vb.width as u32,
-            height: vb.height as u32,
-            is_primary: true,
-            dpi_x: 96,
-            scale_factor: 1.0,
-        });
     }
 
     Ok(monitors)

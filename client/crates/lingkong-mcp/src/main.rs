@@ -84,11 +84,12 @@ fn read_local_auth_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn load_roster() -> DeviceRoster {
-    fs::read_to_string(app_data_dir().join("devices.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<DeviceRoster>(&s).ok())
-        .unwrap_or_default()
+fn load_roster() -> Result<DeviceRoster> {
+    match fs::read_to_string(app_data_dir().join("devices.json")) {
+        Ok(raw) => serde_json::from_str(&raw).context("设备列表无效，已停止调用。"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DeviceRoster::default()),
+        Err(e) => Err(e).context("无法读取设备列表，已停止调用。"),
+    }
 }
 
 fn save_roster(roster: &DeviceRoster) -> Result<()> {
@@ -205,7 +206,10 @@ fn parse_pair_string(pair: &str) -> Result<(String, String, String)> {
 
 async fn handle_device_manage(client: &Client, args: &Value) -> Value {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
-    let mut roster = load_roster();
+    let Ok(mut roster) = load_roster() else {
+        return json!({"isError":true, "content":[{"type":"text","text":"设备列表不可用，请在灵控中检查。"}]});
+    };
+    let previous = roster.active_device_id.clone();
 
     let (is_err, text, data) = match action {
         "list" => {
@@ -244,20 +248,14 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
                 .trim();
             if target.eq_ignore_ascii_case("local") || target == "本机" {
                 roster.active_device_id = "local".into();
-                let _ = save_roster(&roster);
                 (
                     false,
                     "已切换默认控制目标为：本机 (local)".into(),
                     json!({ "active_device_id": "local" }),
                 )
-            } else if let Some(dev) = roster
-                .devices
-                .iter()
-                .find(|d| d.id == target || d.name.eq_ignore_ascii_case(target))
-                .cloned()
+            } else if let Ok(Some(dev)) = resolve_device(&roster, Some(target)).map(|d| d.cloned())
             {
                 roster.active_device_id = dev.id.clone();
-                let _ = save_roster(&roster);
                 (
                     false,
                     format!(
@@ -350,6 +348,9 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
                                 .unwrap_or(1);
                             format!("dev-{}", ts)
                         });
+                    if !valid_device_id(&id, &token) {
+                        return json!({"isError":true,"content":[{"type":"text","text":"无效的远程设备 ID，请重新配对。"}]});
+                    }
                     roster.devices.retain(|d| d.id != id && d.url != url);
                     roster.devices.push(RemoteDevice {
                         id: id.clone(),
@@ -361,7 +362,6 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
                     if action == "connect" {
                         roster.active_device_id = id.clone();
                     }
-                    let _ = save_roster(&roster);
                     (
                         false,
                         format!(
@@ -389,7 +389,6 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
             if roster.active_device_id == target {
                 roster.active_device_id = "local".into();
             }
-            let _ = save_roster(&roster);
             (
                 false,
                 format!("已移除远程设备「{}」", target),
@@ -430,11 +429,10 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
                     Ok(resp) => {
                         let code = resp.status().as_u16();
                         let ms = t0.elapsed().as_millis();
-                        let body: Value = resp.json().await.unwrap_or_default();
                         (
                             code != 200,
                             format!("远程设备「{}」响应 HTTP {} ({} ms)", dev.name, code, ms),
-                            json!({ "device": dev.name, "status_code": code, "latency_ms": ms, "detail": body }),
+                            json!({ "device": dev.name, "status_code": code, "latency_ms": ms }),
                         )
                     }
                     Err(e) => (
@@ -458,6 +456,20 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
         ),
     };
 
+    if !is_err
+        && matches!(action, "use" | "connect" | "add" | "remove")
+        && save_roster(&roster).is_err()
+    {
+        return json!({"isError":true,"content":[{"type":"text","text":"无法保存设备列表，请检查设备设置。"}]});
+    }
+    if !is_err
+        && (matches!(action, "use" | "connect") || previous != roster.active_device_id)
+        && resolve_device(&roster, None).is_ok()
+        && let Some(token) = read_local_auth_token()
+        && let Some(event) = focus_notice(&roster.active_device_id, "cua_device_manage", None)
+    {
+        report_focus(client, &token, event).await;
+    }
     json!({
         "content": [{
             "type": "text",
@@ -467,33 +479,236 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
     })
 }
 
-async fn resolve_target_endpoint(
-    client: &Client,
-    explicit_device: Option<&str>,
-) -> Result<(String, String, bool)> {
-    let roster = load_roster();
-    let target = explicit_device
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&roster.active_device_id);
+fn valid_device_id(id: &str, token: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !id.eq_ignore_ascii_case("local")
+        && id != "本机"
+        && id != token
+}
 
+fn resolve_device<'a>(
+    roster: &'a DeviceRoster,
+    explicit: Option<&str>,
+) -> Result<Option<&'a RemoteDevice>> {
+    let target = explicit.unwrap_or(&roster.active_device_id).trim();
     if target.eq_ignore_ascii_case("local") || target == "本机" {
-        let token = ensure_local_daemon_running(client).await?;
-        return Ok((LOCAL_DAEMON_BASE.to_string(), token, false));
+        return Ok(None);
     }
+    anyhow::ensure!(!target.is_empty(), "目标设备不能为空");
+    let remote = if let Some(d) = roster.devices.iter().find(|d| d.id == target) {
+        d
+    } else {
+        // A removed default ID must not silently resolve to some other machine's name.
+        anyhow::ensure!(explicit.is_some(), "当前设备已不可用，请重新选择设备。");
+        let mut by_alias = roster
+            .devices
+            .iter()
+            .filter(|d| d.name.eq_ignore_ascii_case(target));
+        let d = by_alias
+            .next()
+            .context("未找到目标设备，请先检查灵控「设备互联」中的设备列表。")?;
+        anyhow::ensure!(by_alias.next().is_none(), "别名重复，请指定设备 ID。");
+        d
+    };
+    anyhow::ensure!(
+        valid_device_id(&remote.id, &remote.token),
+        "设备 ID 无效，请重新配对。"
+    );
+    anyhow::ensure!(
+        roster.devices.iter().filter(|d| d.id == remote.id).count() == 1,
+        "目标设备 ID 重复，请先检查设备列表。"
+    );
+    Ok(Some(remote))
+}
 
-    if let Some(dev) = roster
-        .devices
-        .iter()
-        .find(|d| d.id == target || d.name.eq_ignore_ascii_case(target))
+// Never attach arguments, prompts, URLs, or credentials to a focus notification.
+fn focus_notice(device: &str, tool: &str, monitor: Option<u64>) -> Option<Value> {
+    let monitor = match tool {
+        "cua_screenshot" => Some(monitor.unwrap_or(0)),
+        "cua_mouse_action" => monitor,
+        "cua_device_manage"
+        | "cua_session_control"
+        | "cua_click_element"
+        | "cua_keyboard_action"
+        | "cua_window_manage"
+        | "cua_privacy_shield"
+        | "cua_flight_log" => None,
+        _ => return None,
+    };
+    let mut event = json!({
+        "source": format!("mcp-{}", std::process::id()),
+        "device": device,
+        "action": tool,
+    });
+    if let Some(index) = monitor {
+        event["monitor"] = json!(u8::try_from(index).ok()?);
+    }
+    Some(event)
+}
+
+// Stdio calls are serial. Bound the loopback notification so an unavailable
+// desktop UI never holds a tool call open for the normal network timeout.
+async fn report_focus(client: &Client, local_token: &str, event: Value) {
+    let _ = client
+        .post(format!("{LOCAL_DAEMON_BASE}/api/ai-focus"))
+        .timeout(Duration::from_millis(120))
+        .bearer_auth(local_token)
+        .json(&event)
+        .send()
+        .await;
+}
+
+const VIEW_REQUIRED: &str =
+    "远程桌面尚未获准共享。请等待用户在灵控桌面确认共享，不要自动重试。用户确认后先重新截图。";
+const PAUSED: &str =
+    "AI 输入已暂停。请停止操作，勿自动重试或自行恢复。等待用户交还控制权后，先重新截图再继续任务。";
+
+#[derive(Deserialize)]
+struct ViewGrant {
+    ok: bool,
+    session: Option<String>,
+    error: Option<String>,
+}
+
+async fn approved_session(
+    client: &Client,
+    local_token: &str,
+    remote: &RemoteDevice,
+    explicit: Option<&str>,
+) -> Result<String> {
+    // Only the authenticated local desktop can provide an already-approved
+    // session. Never use a session from the model or forward one after a re-pair.
+    let response = client
+        .post(format!("{LOCAL_DAEMON_BASE}/api/view-key"))
+        .timeout(Duration::from_secs(15))
+        .bearer_auth(local_token)
+        .json(&json!({"device":remote.id}))
+        .send()
+        .await
+        .context(VIEW_REQUIRED)?;
+    let status = response.status();
+    let grant = response.json::<ViewGrant>().await.context(VIEW_REQUIRED)?;
+    anyhow::ensure!(!grant.error.as_deref().is_some_and(is_paused), PAUSED);
+    anyhow::ensure!(status.is_success(), VIEW_REQUIRED);
+    validate_grant(grant, remote, &load_roster()?, explicit)
+}
+
+fn validate_grant(
+    grant: ViewGrant,
+    remote: &RemoteDevice,
+    roster: &DeviceRoster,
+    explicit: Option<&str>,
+) -> Result<String> {
+    let current = resolve_device(roster, explicit)?;
+    anyhow::ensure!(
+        current
+            .is_some_and(|d| d.id == remote.id && d.url == remote.url && d.token == remote.token),
+        "目标设备已变更。请用户重新确认共享，不要自动重试。"
+    );
+    grant
+        .session
+        .filter(|key| grant.ok && !key.trim().is_empty())
+        .context(VIEW_REQUIRED)
+}
+
+fn contains_session(value: &Value, key: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(key),
+        Value::Array(items) => items.iter().any(|item| contains_session(item, key)),
+        Value::Object(map) => map.iter().any(|(name, v)| {
+            name == "lingkong_session" || name.contains(key) || contains_session(v, key)
+        }),
+        _ => false,
+    }
+}
+
+fn is_paused(message: &str) -> bool {
+    [
+        "人工接管",
+        "人工礼让暂停",
+        "AI 已暂停",
+        "AI 输入已暂停",
+        "人工控制中",
+        "AI 保持暂停",
+        "被控端已暂停",
+        "安全熔断",
+        "交还控制权",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+}
+
+async fn desktop_call(client: &Client, mut req: Value, tool: &str) -> Result<Value> {
+    let target = req
+        .pointer_mut("/params/arguments")
+        .and_then(Value::as_object_mut)
+        .and_then(|args| args.remove("device"));
+    let explicit = target
+        .as_ref()
+        .map(|value| value.as_str().context("设备 ID 必须为字符串"))
+        .transpose()?;
+    let roster = load_roster()?;
+    let remote = resolve_device(&roster, explicit)?;
+    let device = remote.map_or("local", |d| d.id.as_str());
+    let monitor = req
+        .pointer("/params/arguments/monitor")
+        .map(|value| value.as_u64().context("无效的显示器编号。"))
+        .transpose()?;
+    let notice = focus_notice(device, tool, monitor).context("未知工具或显示器编号无效。")?;
+    let local_token = if remote.is_some() {
+        read_local_auth_token().context(VIEW_REQUIRED)?
+    } else {
+        ensure_local_daemon_running(client).await?
+    };
+    report_focus(client, &local_token, notice).await;
+
+    req.as_object_mut()
+        .context("无效的 MCP 请求")?
+        .remove("lingkong_session");
+    let (base, token) = if let Some(d) = remote {
+        req["lingkong_session"] =
+            Value::String(approved_session(client, &local_token, d, explicit).await?);
+        (d.url.as_str(), d.token.as_str())
+    } else {
+        (LOCAL_DAEMON_BASE, local_token.as_str())
+    };
+    let response = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(token)
+        .header("X-LingKong-Caller", local_caller_name())
+        .json(&req)
+        .send()
+        .await
+        .context("无法连接目标设备，请检查连接状态。")?;
+    let status = response.status();
+    let value = response
+        .json::<Value>()
+        .await
+        .context("目标设备没有返回有效的 MCP 响应。")?;
+    if let Some(key) = req["lingkong_session"].as_str() {
+        anyhow::ensure!(!contains_session(&value, key), "已拒绝包含会话凭据的响应。");
+    }
+    if !status.is_success() {
+        let msg = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("目标设备拒绝了请求");
+        anyhow::ensure!(!is_paused(msg), PAUSED);
+        anyhow::bail!("HTTP {}: {}", status.as_u16(), msg);
+    }
+    if value.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+        && value
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(is_paused)
     {
-        return Ok((dev.url.clone(), dev.token.clone(), true));
+        anyhow::bail!(PAUSED);
     }
-
-    anyhow::bail!(
-        "未找到目标设备「{}」，请先在灵控「设备互联」添加该设备或切回 local。",
-        target
-    )
+    Ok(value)
 }
 
 #[tokio::main]
@@ -502,6 +717,7 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(4)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()
         .context("Failed to create HTTP client")?;
@@ -521,7 +737,7 @@ async fn main() -> Result<()> {
             continue;
         }
 
-        let mut req: Value = match serde_json::from_str(trimmed) {
+        let req: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = json!({
@@ -566,7 +782,7 @@ async fn main() -> Result<()> {
                         },
                         "serverInfo": {
                             "name": "lingkong-mcp",
-                            "version": "0.5.0"
+                            "version": env!("CARGO_PKG_VERSION")
                         }
                     }
                 })
@@ -577,10 +793,10 @@ async fn main() -> Result<()> {
             }
             "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
             "tools/list" => {
-                match resolve_target_endpoint(&client, Some("local")).await {
-                    Ok((base, token, _)) => {
+                match ensure_local_daemon_running(&client).await {
+                    Ok(token) => {
                         match client
-                            .post(format!("{}/mcp", base))
+                            .post(format!("{LOCAL_DAEMON_BASE}/mcp"))
                             .bearer_auth(&token)
                             .json(&req)
                             .send()
@@ -645,13 +861,8 @@ async fn main() -> Result<()> {
                     let res = handle_device_manage(&client, &args).await;
                     json!({ "jsonrpc": "2.0", "id": id, "result": res })
                 } else {
-                    let explicit_device = req
-                        .pointer_mut("/params/arguments")
-                        .and_then(Value::as_object_mut)
-                        .and_then(|map| map.remove("device"))
-                        .and_then(|v| v.as_str().map(|s| s.to_string()));
-
-                    match resolve_target_endpoint(&client, explicit_device.as_deref()).await {
+                    match desktop_call(&client, req, &tool_name).await {
+                        Ok(response) => response,
                         Err(e) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -660,53 +871,6 @@ async fn main() -> Result<()> {
                                 "isError": true
                             }
                         }),
-                        Ok((base, token, _is_remote)) => {
-                            match client
-                                .post(format!("{}/mcp", base))
-                                .bearer_auth(&token)
-                                .header("X-LingKong-Caller", local_caller_name())
-                                .json(&req)
-                                .send()
-                                .await
-                            {
-                                Ok(resp) => {
-                                    let status = resp.status();
-                                    match resp.json::<Value>().await {
-                                        Ok(val) => {
-                                            if !status.is_success() {
-                                                let msg = val
-                                                    .get("error")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or("远程设备拒绝了请求");
-                                                json!({
-                                                    "jsonrpc": "2.0",
-                                                    "id": id,
-                                                    "result": {
-                                                        "content": [{ "type": "text", "text": format!("HTTP {}: {}", status.as_u16(), msg) }],
-                                                        "isError": true
-                                                    }
-                                                })
-                                            } else {
-                                                val
-                                            }
-                                        }
-                                        Err(e) => json!({
-                                            "jsonrpc": "2.0",
-                                            "id": id,
-                                            "error": { "code": -32603, "message": format!("Invalid response JSON: {}", e) }
-                                        }),
-                                    }
-                                }
-                                Err(e) => json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "content": [{ "type": "text", "text": format!("无法连接目标设备 ({}): {}", base, e) }],
-                                        "isError": true
-                                    }
-                                }),
-                            }
-                        }
                     }
                 }
             }
@@ -722,4 +886,147 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str, name: &str) -> RemoteDevice {
+        RemoteDevice {
+            id: id.into(),
+            name: name.into(),
+            url: format!("https://{id}.invalid"),
+            token: String::from("test-only"),
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn device_override_and_clear_follow_the_actual_target() {
+        let roster = DeviceRoster {
+            active_device_id: "first".into(),
+            devices: vec![device("first", "First"), device("second", "Other")],
+        };
+        assert_eq!(resolve_device(&roster, None).unwrap().unwrap().id, "first");
+        assert_eq!(
+            resolve_device(&roster, Some(" other "))
+                .unwrap()
+                .unwrap()
+                .id,
+            "second"
+        );
+        assert_eq!(
+            resolve_device(&roster, Some("second")).unwrap().unwrap().id,
+            "second"
+        );
+        assert!(resolve_device(&roster, Some("local")).unwrap().is_none());
+        assert!(resolve_device(&roster, Some("unknown")).is_err());
+        assert!(resolve_device(&roster, Some("")).is_err());
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_targets_cannot_receive_a_session() {
+        let roster = DeviceRoster {
+            active_device_id: "first".into(),
+            devices: vec![device("first", "Alias"), device("first", "Other")],
+        };
+        assert!(resolve_device(&roster, None).is_err());
+        assert!(resolve_device(&roster, Some("Alias")).is_err());
+        assert!(!valid_device_id("local", "test-only"));
+        assert!(!valid_device_id("test-only", "test-only"));
+        assert!(!valid_device_id("invalid/path", "test-only"));
+    }
+
+    #[test]
+    fn focus_never_exposes_arguments_or_unknown_commands() {
+        let event = focus_notice("dev-1", "cua_keyboard_action", Some(3)).unwrap();
+        assert_eq!(
+            event,
+            json!({
+                "source": format!("mcp-{}",std::process::id()),
+                "device": "dev-1",
+                "action":"cua_keyboard_action",
+            })
+        );
+        assert_eq!(
+            focus_notice("local", "cua_screenshot", None).unwrap()["monitor"],
+            0
+        );
+        assert_eq!(
+            focus_notice("dev-1", "cua_screenshot", Some(1)).unwrap()["monitor"],
+            1
+        );
+        assert!(focus_notice("dev-1", "unrecognized", None).is_none());
+        assert!(focus_notice("dev-1", "cua_screenshot", Some(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn require_current_approved_grant_and_original_endpoint() {
+        let remote = device("dev-1", "example");
+        let mut roster = DeviceRoster {
+            devices: vec![remote.clone()],
+            active_device_id: remote.id.clone(),
+        };
+        let grant = || ViewGrant {
+            ok: true,
+            session: Some("example".into()),
+            error: None,
+        };
+        assert!(validate_grant(grant(), &remote, &roster, None).is_ok());
+        assert!(
+            validate_grant(
+                ViewGrant {
+                    ok: false,
+                    ..grant()
+                },
+                &remote,
+                &roster,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_grant(
+                ViewGrant {
+                    session: None,
+                    ..grant()
+                },
+                &remote,
+                &roster,
+                None
+            )
+            .is_err()
+        );
+        roster.active_device_id = "local".into();
+        assert!(validate_grant(grant(), &remote, &roster, None).is_err());
+        assert!(validate_grant(grant(), &remote, &roster, Some("example")).is_ok());
+        roster.active_device_id = remote.id.clone();
+        roster.devices[0].token.clear();
+        assert!(validate_grant(grant(), &remote, &roster, None).is_err());
+        roster.devices[0].token = remote.token.clone();
+        roster.devices[0].url = String::from("https://other.invalid");
+        assert!(validate_grant(grant(), &remote, &roster, None).is_err());
+        roster.devices.clear();
+        assert!(validate_grant(grant(), &remote, &roster, None).is_err());
+    }
+
+    #[test]
+    fn handoff_is_a_pause_not_a_retry() {
+        assert!(is_paused("人工接管或 AI 已暂停，请等待交还后重新截图"));
+        assert!(is_paused("安全熔断"));
+        assert!(!is_paused("交还后请先重新截图，再根据新画面继续操作"));
+        assert!(contains_session(
+            &json!({"result":{"content":[{"text":"value of grant-value"}]}}),
+            "grant-value"
+        ));
+        assert!(contains_session(
+            &json!({"result":{"lingkong_session":"redacted"}}),
+            "grant-value"
+        ));
+        assert!(!contains_session(
+            &json!({"result":{"content":[{"text":"OK"}]}}),
+            "grant-value"
+        ));
+    }
 }

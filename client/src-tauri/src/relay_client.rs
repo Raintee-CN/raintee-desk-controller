@@ -138,14 +138,11 @@ pub fn spawn_relay_tunnel_worker(state: Arc<LingKongState>) {
             }
 
             let ws_url = http_to_ws_url(&relay_url, &device_id, &device_name);
-            tracing::info!("Connecting to LingKong Cloud Relay: {}", ws_url);
+            tracing::info!("Connecting to configured relay");
 
             match tokio_tungstenite::connect_async(&ws_url).await {
                 Ok((ws_stream, _)) => {
-                    tracing::info!(
-                        "Connected to LingKong Cloud Relay v2 (device_id={})",
-                        device_id
-                    );
+                    tracing::info!("Connected to LingKong Cloud Relay v2");
                     state.set_relay_connected(true);
 
                     let (mut ws_write, mut ws_read) = ws_stream.split();
@@ -234,7 +231,7 @@ pub fn spawn_relay_tunnel_worker(state: Arc<LingKongState>) {
                     state.set_relay_connected(false);
                 }
                 Err(e) => {
-                    tracing::warn!("Relay connect failed ({}): {}", ws_url, e);
+                    tracing::warn!("Relay connection failed: {:?}", std::mem::discriminant(&e));
                     state.set_relay_connected(false);
                 }
             }

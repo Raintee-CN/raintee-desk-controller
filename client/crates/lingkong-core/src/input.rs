@@ -1,5 +1,7 @@
 use anyhow::{Result, bail};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use tokio::sync::broadcast;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -16,12 +18,134 @@ use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 use crate::config::SYNTHETIC_EXTRA_INFO;
 use crate::dpi::{get_cursor_pos, screen_to_virtual_normalized};
 use crate::state::{HudEvent, LingKongState};
+use crate::window_mgr::{KeyboardFocus, check_shared_input, check_shared_keyboard, keyboard_focus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButtonKind {
     Left,
     Right,
     Middle,
+}
+
+tokio::task_local! {
+    // Missing scope means local input. A shared scope with no verified focus
+    // still permits a checked mouse action, but never keyboard input.
+    static SHARED_FOCUS: Option<KeyboardFocus>;
+}
+
+/// Scope one already-authorized dispatch. Keep input futures within this task;
+/// spawned tasks do not inherit Tokio task-local data.
+pub async fn with_shared_input<F: std::future::Future>(remote: bool, action: F) -> F::Output {
+    if remote {
+        SHARED_FOCUS.scope(keyboard_focus(), action).await
+    } else {
+        action.await
+    }
+}
+
+fn recheck_keyboard(state: &LingKongState) -> Result<()> {
+    if let Ok(expected) = SHARED_FOCUS.try_with(|&focus| focus) {
+        check_shared_keyboard(&state.privacy_rules.read(), expected)?;
+    }
+    Ok(())
+}
+
+fn require_cursor(target: (i32, i32), actual: (i32, i32)) -> Result<()> {
+    // Absolute Win32 mouse normalization may round by one physical pixel.
+    if target.0.abs_diff(actual.0) > 1 || target.1.abs_diff(actual.1) > 1 {
+        bail!("鼠标位置已改变，已取消操作");
+    }
+    Ok(())
+}
+
+fn recheck_pointer(state: &LingKongState, target: (i32, i32), at_cursor: bool) -> Result<()> {
+    if SHARED_FOCUS.try_with(|_| ()).is_ok() {
+        let point = if at_cursor {
+            let cursor = get_cursor_pos()?;
+            require_cursor(target, cursor)?;
+            cursor
+        } else {
+            target
+        };
+        let rules = state.privacy_rules.read().clone();
+        check_shared_input(&rules, Some(point))?;
+        if at_cursor && get_cursor_pos()? != point {
+            bail!("鼠标位置已改变，已取消操作");
+        }
+    }
+    Ok(())
+}
+
+// A cancelled future is dropped at an await, so cleanup must not depend on reaching
+// the end of the operation. Register the busy flag first so it is cleared last.
+struct Activity<'a> {
+    busy: &'a AtomicBool,
+    events: &'a broadcast::Sender<HudEvent>,
+    drag_end: Option<HudEvent>,
+}
+
+impl<'a> Activity<'a> {
+    fn begin(state: &'a LingKongState) -> Self {
+        Self::track(&state.synthetic_busy, &state.events_tx)
+    }
+
+    fn track(busy: &'a AtomicBool, events: &'a broadcast::Sender<HudEvent>) -> Self {
+        busy.store(true, Ordering::SeqCst);
+        Self {
+            busy,
+            events,
+            drag_end: None,
+        }
+    }
+}
+
+impl Drop for Activity<'_> {
+    fn drop(&mut self) {
+        if let Some(event) = self.drag_end.take() {
+            let _ = self.events.send(event);
+        }
+        self.busy.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Tracks only successful downs. Normal release can report errors, while Drop
+/// retries an interrupted release and still unwinds every other held key.
+struct HeldInputs<T: Copy, F: FnMut(T) -> Result<()>> {
+    held: Vec<T>,
+    release: F,
+}
+
+impl<T: Copy, F: FnMut(T) -> Result<()>> HeldInputs<T, F> {
+    fn new(release: F) -> Self {
+        Self {
+            held: Vec::new(),
+            release,
+        }
+    }
+
+    fn register(&mut self, sent: Result<()>, up: T) -> Result<()> {
+        sent?;
+        self.held.push(up);
+        Ok(())
+    }
+
+    fn release_last(&mut self) -> Result<()> {
+        if let Some(&up) = self.held.last() {
+            (self.release)(up)?;
+            self.held.pop();
+        }
+        Ok(())
+    }
+}
+
+impl<T: Copy, F: FnMut(T) -> Result<()>> Drop for HeldInputs<T, F> {
+    fn drop(&mut self) {
+        while let Some(up) = self.held.pop() {
+            if (self.release)(up).is_err() {
+                tracing::warn!("System could not release a synthetic input");
+            }
+        }
+    }
 }
 
 fn move_cursor_os(px: i32, py: i32) -> Result<()> {
@@ -80,7 +204,7 @@ pub async fn move_mouse(
     target_y: i32,
     smooth: bool,
 ) -> Result<()> {
-    state.set_synthetic_busy(true);
+    let _activity = Activity::begin(state);
     let res = async {
         if !smooth {
             move_cursor_os(target_x, target_y)?;
@@ -121,6 +245,9 @@ pub async fn move_mouse(
                 inv * inv * (start_y as f64) + 2.0 * inv * t * ctrl_y + t * t * (target_y as f64);
             let px = bx.round() as i32;
             let py = by.round() as i32;
+            if i == steps {
+                recheck_pointer(state, (px, py), false)?;
+            }
             move_cursor_os(px, py)?;
             let _ = state.events_tx.send(HudEvent::CursorMoved {
                 x: px,
@@ -133,7 +260,6 @@ pub async fn move_mouse(
     }
     .await;
     tokio::time::sleep(Duration::from_millis(45)).await;
-    state.set_synthetic_busy(false);
     res
 }
 
@@ -153,7 +279,8 @@ pub async fn click_mouse(
         _ => get_cursor_pos()?,
     };
 
-    state.set_synthetic_busy(true);
+    let _activity = Activity::begin(state);
+    let mut buttons = HeldInputs::new(|up| send_mouse_input(0, 0, 0, up));
     let (down_flag, up_flag, ripple_kind) = match button {
         MouseButtonKind::Left => (
             MOUSEEVENTF_LEFTDOWN,
@@ -172,14 +299,14 @@ pub async fn click_mouse(
 
     let clicks = if double { 2 } else { 1 };
     for c in 0..clicks {
-        send_mouse_input(0, 0, 0, down_flag)?;
+        recheck_pointer(state, (tx, ty), true)?;
+        buttons.register(send_mouse_input(0, 0, 0, down_flag), up_flag)?;
         tokio::time::sleep(Duration::from_millis(22)).await;
-        send_mouse_input(0, 0, 0, up_flag)?;
+        buttons.release_last()?;
         if c + 1 < clicks {
             tokio::time::sleep(Duration::from_millis(45)).await;
         }
     }
-    state.set_synthetic_busy(false);
     Ok((tx, ty))
 }
 
@@ -191,8 +318,20 @@ pub async fn drag_mouse(
     end_y: i32,
 ) -> Result<()> {
     move_mouse(state, start_x, start_y, true).await?;
-    state.set_synthetic_busy(true);
-    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN)?;
+    let mut activity = Activity::begin(state);
+    let mut buttons = HeldInputs::new(|up| send_mouse_input(0, 0, 0, up));
+    recheck_pointer(state, (start_x, start_y), true)?;
+    buttons.register(
+        send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+        MOUSEEVENTF_LEFTUP,
+    )?;
+    activity.drag_end = Some(HudEvent::DragTether {
+        active: false,
+        start_x,
+        start_y,
+        cur_x: end_x,
+        cur_y: end_y,
+    });
     let _ = state.events_tx.send(HudEvent::DragTether {
         active: true,
         start_x,
@@ -208,6 +347,7 @@ pub async fn drag_mouse(
         let ease = 1.0 - (1.0 - t).powi(2);
         let cx = start_x + (((end_x - start_x) as f64) * ease).round() as i32;
         let cy = start_y + (((end_y - start_y) as f64) * ease).round() as i32;
+        recheck_pointer(state, (cx, cy), false)?;
         move_cursor_os(cx, cy)?;
         let _ = state.events_tx.send(HudEvent::CursorMoved {
             x: cx,
@@ -224,20 +364,13 @@ pub async fn drag_mouse(
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
 
-    send_mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP)?;
-    let _ = state.events_tx.send(HudEvent::DragTether {
-        active: false,
-        start_x,
-        start_y,
-        cur_x: end_x,
-        cur_y: end_y,
-    });
+    buttons.release_last()?;
+    drop(activity);
     let _ = state.events_tx.send(HudEvent::MouseRipple {
         x: end_x,
         y: end_y,
         kind: "left".into(),
     });
-    state.set_synthetic_busy(false);
     Ok(())
 }
 
@@ -254,8 +387,9 @@ pub async fn scroll_mouse(
         }
         _ => get_cursor_pos()?,
     };
-    state.set_synthetic_busy(true);
+    let _activity = Activity::begin(state);
     let wheel_amount = (delta_notches * 120) as u32;
+    recheck_pointer(state, (cx, cy), true)?;
     send_mouse_input(0, 0, wheel_amount, MOUSEEVENTF_WHEEL)?;
     let _ = state.events_tx.send(HudEvent::MouseRipple {
         x: cx,
@@ -266,22 +400,21 @@ pub async fn scroll_mouse(
             "scroll_down".into()
         },
     });
-    state.set_synthetic_busy(false);
     Ok((cx, cy))
 }
 
 pub async fn type_unicode_text(state: &LingKongState, text: &str) -> Result<()> {
-    state.set_synthetic_busy(true);
-    let preview: String = text.chars().take(18).collect();
-    let suffix = if text.chars().count() > 18 { "…" } else { "" };
+    let _activity = Activity::begin(state);
+    let mut held = HeldInputs::new(|vk| send_vk(vk, true));
     let _ = state.events_tx.send(HudEvent::KeystrokeToast {
-        label: format!("⌨ 输入 「{}{}」", preview, suffix),
+        label: format!("⌨ 输入 {} 个字符", text.chars().count()),
     });
 
     for ch in text.chars() {
+        recheck_keyboard(state)?;
         if ch == '\n' {
-            send_vk(VK_RETURN, false)?;
-            send_vk(VK_RETURN, true)?;
+            held.register(send_vk(VK_RETURN, false), VK_RETURN)?;
+            held.release_last()?;
             tokio::time::sleep(Duration::from_millis(6)).await;
             continue;
         }
@@ -318,13 +451,17 @@ pub async fn type_unicode_text(state: &LingKongState, text: &str) -> Result<()> 
             });
         }
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            state.set_synthetic_busy(false);
+        if sent as usize != inputs.len() {
+            // A short batch ending on a down event left precisely one UTF-16
+            // unit pressed. Attempt only its corresponding up; never replay text.
+            if sent % 2 == 1 && (sent as usize) < inputs.len() {
+                let up = &inputs[sent as usize..sent as usize + 1];
+                let _ = unsafe { SendInput(up, std::mem::size_of::<INPUT>() as i32) };
+            }
             bail!("Win32 SendInput (unicode text) failed");
         }
         tokio::time::sleep(Duration::from_millis(4)).await;
     }
-    state.set_synthetic_busy(false);
     Ok(())
 }
 
@@ -426,21 +563,129 @@ pub async fn send_hotkey(state: &LingKongState, keys: &[String]) -> Result<Strin
     }
 
     let combo_label = labels.join(" + ");
-    state.set_synthetic_busy(true);
+    let _activity = Activity::begin(state);
+    let mut held = HeldInputs::new(|vk| send_vk(vk, true));
     let _ = state.events_tx.send(HudEvent::KeystrokeToast {
-        label: format!("⌨ {}", combo_label),
+        label: format!("⌨ 组合键（{} 键）", parsed.len()),
     });
 
     for &vk in &parsed {
-        send_vk(vk, false)?;
+        recheck_keyboard(state)?;
+        held.register(send_vk(vk, false), vk)?;
         tokio::time::sleep(Duration::from_millis(12)).await;
     }
     tokio::time::sleep(Duration::from_millis(24)).await;
-    for &vk in parsed.iter().rev() {
-        send_vk(vk, true)?;
+    for _ in &parsed {
+        held.release_last()?;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    state.set_synthetic_busy(false);
     Ok(combo_label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_input_scope_preserves_unverified_focus_and_does_not_leak() {
+        let no_scope = || SHARED_FOCUS.try_with(|_| ()).is_err();
+        assert!(no_scope());
+        SHARED_FOCUS
+            .scope(None, async {
+                tokio::task::yield_now().await;
+                assert!(SHARED_FOCUS.try_with(|f| f.is_none()).unwrap());
+                assert!(tokio::spawn(async move { no_scope() }).await.unwrap());
+            })
+            .await;
+        assert!(with_shared_input(false, async { no_scope() }).await);
+    }
+
+    #[test]
+    fn shared_pointer_allows_rounding_but_rejects_displaced_cursor() {
+        assert!(require_cursor((-600, 65), (-599, 64)).is_ok());
+        assert!(require_cursor((-600, 65), (-599, 63)).is_err());
+        assert!(require_cursor((i32::MIN, 65), (i32::MAX, 65)).is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_drag_releases_before_clearing_hud_and_busy_flag() {
+        let busy = AtomicBool::new(false);
+        let (events, mut receiver) = broadcast::channel(1);
+        let mut released = false;
+        {
+            let mut action = Box::pin(async {
+                let mut activity = Activity::track(&busy, &events);
+                let mut buttons = HeldInputs::new(|()| {
+                    assert!(busy.load(Ordering::SeqCst));
+                    released = true;
+                    Ok(())
+                });
+                buttons.register(Ok(()), ()).unwrap();
+                activity.drag_end = Some(HudEvent::DragTether {
+                    active: false,
+                    start_x: 1,
+                    start_y: 1,
+                    cur_x: 2,
+                    cur_y: 2,
+                });
+                std::future::pending::<()>().await;
+            });
+            tokio::select! {
+                biased;
+                _ = &mut action => panic!("drag unexpectedly completed"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert!(released);
+        assert!(!busy.load(Ordering::SeqCst));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(HudEvent::DragTether { active: false, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_only_outstanding_inputs_in_reverse_order() {
+        let mut released = Vec::new();
+        {
+            let mut action = Box::pin(async {
+                let mut keys = HeldInputs::new(|key| {
+                    released.push(key);
+                    Ok(())
+                });
+                for key in 1..=3 {
+                    keys.register(Ok(()), key).unwrap();
+                }
+                keys.release_last().unwrap();
+                std::future::pending::<()>().await;
+            });
+            tokio::select! {
+                biased;
+                _ = &mut action => panic!("action unexpectedly completed"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(released, [3, 2, 1]);
+    }
+
+    #[test]
+    fn failed_down_is_never_released_and_failed_up_does_not_skip_other_keys() {
+        let mut attempts = Vec::new();
+        {
+            let mut keys = HeldInputs::new(|key| {
+                attempts.push(key);
+                if key == 2 {
+                    bail!("simulated release failure");
+                }
+                Ok(())
+            });
+            keys.register(Ok(()), 1).unwrap();
+            keys.register(Ok(()), 2).unwrap();
+            keys.register(Err(anyhow::anyhow!("simulated down failure")), 3)
+                .unwrap_err();
+            keys.release_last().unwrap_err();
+        }
+        assert_eq!(attempts, [2, 2, 1]);
+    }
 }

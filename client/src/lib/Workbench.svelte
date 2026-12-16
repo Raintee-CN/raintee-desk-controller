@@ -2,6 +2,9 @@
   import { onMount } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { api } from "./api";
+  import { DesktopView } from "./remote.svelte";
+  import type { ShareAction } from "./sharing";
+  import RemotePanel from "./components/RemotePanel.svelte";
   import ViewportPanel from "./components/ViewportPanel.svelte";
   import GuardTab from "./components/GuardTab.svelte";
   import DevicesTab from "./components/DevicesTab.svelte";
@@ -16,6 +19,37 @@
     SomElement,
     WindowEntry,
   } from "./types";
+
+  const remote = new DesktopView();
+  let handback: HTMLDialogElement;
+  let confirmTarget = $state.raw<{ view: typeof remote.view; phase: string; frame: number } | null>(null);
+
+  function action(request: ShareAction) {
+    if (request === "resume") {
+      confirmTarget = { view: remote.view, phase: remote.view.phase, frame: remote.view.frame };
+      handback.showModal();
+    } else void remote.action(request);
+  }
+
+  const sameSession = $derived(confirmTarget?.view === remote.view &&
+    confirmTarget.phase === remote.view.phase && !remote.view.readOnly &&
+    remote.view.frame >= confirmTarget.frame && !!remote.view.image);
+  $effect(() => {
+    if (!sameSession && handback?.open) handback.close();
+  });
+
+  function confirmResume() {
+    if (sameSession) void remote.action("resume");
+    handback.close();
+  }
+
+  function releaseOutsidePanel(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || handback?.open) return;
+    if (remote.view.phase === "manual" || remote.view.phase === "requesting") {
+      event.preventDefault();
+      void remote.action("release");
+    }
+  }
 
   let snapshot = $state<SessionSnapshot>({
     active: false,
@@ -198,7 +232,7 @@
     refreshHealth();
     refreshPrivacyAndWindows();
     refreshFlights();
-    setTimeout(triggerScreenshot, 450);
+    const unmount = remote.mount();
 
     let unlisten: (() => void) | null = null;
     listen<HudEvent>("hud-event", (ev) => {
@@ -218,48 +252,66 @@
 
     const poll = setInterval(refreshHealth, 3000);
     return () => {
+      unmount();
       clearInterval(poll);
       if (unlisten) unlisten();
     };
   });
 </script>
 
+<svelte:window onkeydown={releaseOutsidePanel} />
+
 <div class="h-screen w-screen bg-[#12161F] text-[#EEF2F6] flex flex-col select-text overflow-hidden">
   <header class="h-14 px-5 border-b border-white/8 bg-[#161B26] flex items-center justify-between shrink-0">
-    <div class="flex items-center gap-3.5">
+    <div class="min-w-0 flex items-center gap-3.5">
       <div class="w-3.5 h-3.5 rounded-full bg-[#FF6A1A] shadow-[0_0_12px_#FF6A1A]"></div>
-      <h1 class="text-base font-semibold tracking-tight text-white">LingKong 灵控中枢</h1>
-      <span class="px-2 py-0.5 text-[10px] rounded bg-white/6 text-[#94A3B8]">v0.5.0</span>
+      <h1 class="shrink-0 text-base font-semibold tracking-tight text-white">LingKong 灵控中枢</h1>
+      <span class="px-2 py-0.5 text-[10px] rounded bg-white/6 text-[#94A3B8]">v0.7.0</span>
+      {#if remote.device}
+        <span class="text-xs text-[#67E8F9] truncate max-w-48">{remote.pinNote || "远程桌面"}</span>
+      {:else}
       <span class="px-2.5 py-0.5 text-xs font-medium rounded-full border {modeBadge.cls}">
         {modeBadge.label}
       </span>
       <span class="text-xs text-[#8C97A8] truncate max-w-[230px]">{snapshot.status_text}</span>
+      {/if}
     </div>
 
-    <div class="flex items-center gap-3 text-xs">
-      <div class="flex items-center gap-2 px-2.5 py-1 rounded bg-[#10141D] border border-white/10 tabular-nums">
-        <span class="w-2 h-2 rounded-full {!snapshot.relay_enabled ? 'bg-slate-500' : snapshot.relay_connected ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
-        <span class="text-[#94A3B8]">识别码</span>
-        <span class="font-mono font-semibold text-white">{snapshot.device_id}</span>
-        <span class="text-white/20">|</span>
-        <span class="text-[#94A3B8]">验证码</span>
-        <span class="font-mono font-semibold text-[#FF8C42]">{snapshot.temp_pin}</span>
-      </div>
-      <div class="px-2.5 py-1 rounded bg-[#10141D] border border-white/8 text-[#94A3B8] tabular-nums">
-        ({snapshot.cursor_x}, {snapshot.cursor_y})
-      </div>
+    <div class="shrink-0 flex items-center gap-3 text-xs">
+      {#if remote.sources.length > 1}
+        <select class="max-w-40 py-1 px-2 rounded border border-white/12 bg-[#10141D]" aria-label="选择跟随的 AI 会话"
+          disabled={remote.locked} value={remote.source} onchange={(e) => remote.select(e.currentTarget.value)}>
+          {#each remote.sources as item}
+            <option value={item.source}>{item.source} · {item.device === "local" ? "本机" : item.device}</option>
+          {/each}
+        </select>
+      {/if}
+      {#if remote.code}
+        <span class="text-slate-300">核对码 <strong class="font-mono text-[#FF9852] tracking-widest">{remote.code}</strong></span>
+      {:else if !remote.device}
+        <button class="rounded px-2.5 py-1 bg-white/5 border border-white/10 text-slate-200"
+          role="switch" aria-checked={remote.view.follow} onclick={() => remote.follow(!remote.view.follow)}>
+          跟随 AI · {remote.view.follow ? "开" : "关"}
+        </button>
+      {/if}
       {#if snapshot.active}
         <button
           onclick={() => triggerSessionAction("stop", "已手动释放桌面控制权")}
           class="px-3 py-1.5 rounded-md bg-[#EF4444] hover:bg-[#DC2626] text-white font-medium transition cursor-pointer"
         >
-          立即停止接管
+          停止本机接管
         </button>
       {/if}
     </div>
   </header>
 
   <div class="flex-1 flex min-h-0">
+    {#if remote.device}
+      <RemotePanel view={remote.view} onAction={action}
+        onInput={(input, frame) => remote.input(input, frame)}
+        onMonitor={(index) => remote.monitor(index)}
+        onFollow={(value) => remote.follow(value)} />
+    {:else}
     <ViewportPanel
       bind:overlayMode
       bind:drawCursor
@@ -273,6 +325,7 @@
       onSessionAction={triggerSessionAction}
       onClickSom={testClickSom}
     />
+    {/if}
 
     <aside class="w-[38%] flex flex-col min-h-0 bg-[#151A24]">
       <nav class="flex border-b border-white/8 px-4 pt-3 gap-1 shrink-0">
@@ -311,7 +364,9 @@
             onPatchConfig={patchConfig}
           />
         {:else if activeTab === "devices"}
-          <DevicesTab onPatchConfig={patchConfig} />
+          <DevicesTab onPatchConfig={patchConfig} current={remote.device} locked={remote.locked}
+            onPreview={(id, follow) => remote.open(id, follow)}
+            onRemove={(id) => { if (remote.device === id) remote.local(); }} />
         {:else if activeTab === "privacy"}
           <PrivacyTab
             enabled={snapshot.privacy_shield_enabled}
@@ -336,3 +391,16 @@
     </aside>
   </div>
 </div>
+
+<dialog bind:this={handback} onclose={() => confirmTarget = null} aria-labelledby="handoff-title"
+  class="m-auto max-w-[390px] rounded-xl border border-white/12 bg-[#1B2230] p-6 text-slate-100 shadow-2xl backdrop:bg-black/60">
+  <h2 id="handoff-title" class="text-base font-semibold">将控制权交还 AI？</h2>
+  <p class="mt-3 text-sm text-slate-300 leading-relaxed">
+    AI 将能再次操作「{remote.view.device}」。继续前需要重新截图，之前的点击和输入不会重放。
+  </p>
+  <div class="flex gap-3 justify-end mt-5 text-sm">
+    <button class="px-3 py-2 rounded bg-white/10" onclick={() => handback.close()}>取消</button>
+    <button class="px-3 py-2 rounded bg-[#FF8C42] text-slate-950 font-semibold"
+      onclick={confirmResume}>确认交还</button>
+  </div>
+</dialog>
