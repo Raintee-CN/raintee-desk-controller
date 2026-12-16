@@ -24,11 +24,28 @@ struct Link {
     revision: u64,
     grant: Option<Uuid>,
     last_frame: Option<Instant>,
+    // Include pending consent, where there is a live link but no image yet.
+    last_contact: Instant,
     paused: bool,
     changing: bool,
     readonly: bool,
 }
 impl Link {
+    fn new(ui: Uuid, device: RemoteDevice) -> Self {
+        Self {
+            ui,
+            session: Uuid::new_v4(),
+            device,
+            revision: 0,
+            grant: None,
+            last_frame: None,
+            last_contact: Instant::now(),
+            paused: false,
+            changing: false,
+            readonly: false,
+        }
+    }
+
     fn matches(&self, device: &RemoteDevice) -> bool {
         self.device.id == device.id
             && self.device.url == device.url
@@ -48,6 +65,7 @@ impl Link {
         if revision > self.revision {
             self.last_frame = None;
         }
+        self.last_contact = Instant::now();
         self.revision = revision;
         self.readonly = reply["readOnly"] == true && reply["phase"] != "pending";
         self.paused = matches!(
@@ -108,6 +126,14 @@ impl Viewer {
             client,
             current: Mutex::new(None),
         }
+    }
+    pub(super) fn has_session(&self) -> bool {
+        // A crashed webview may never send "stop". After the host's lease
+        // expires it cannot receive inputs from this link anymore.
+        self.current.try_lock().is_none_or(|slot| {
+            slot.as_ref()
+                .is_some_and(|link| link.last_contact.elapsed() <= super::share::LEASE)
+        })
     }
     async fn send(
         &self,
@@ -225,21 +251,11 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
             let device = paired(&id).ok_or("设备未配对或地址无效")?;
             if slot.as_ref().is_some_and(|old| {
                 old.last_frame
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
+                    .is_some_and(|t| t.elapsed() < super::share::LEASE)
             }) {
                 return Err("请先结束上一个观屏会话");
             }
-            let _ = slot.insert(Link {
-                ui,
-                session: Uuid::new_v4(),
-                device,
-                revision: 0,
-                grant: None,
-                last_frame: None,
-                paused: false,
-                changing: false,
-                readonly: false,
-            });
+            slot.replace(Link::new(ui, device));
         }
         let current = slot
             .as_mut()
@@ -294,26 +310,45 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture() -> Link {
+        Link::new(
+            Uuid::new_v4(),
+            RemoteDevice {
+                id: "test".into(),
+                name: "".into(),
+                url: "https://example.invalid".into(),
+                token: "fixture".into(),
+                note: "".into(),
+            },
+        )
+    }
+
+    #[test]
+    fn viewer_blocks_updates_from_pending_consent_until_stop_or_lease_expiry() {
+        let viewer = Viewer::new();
+        assert!(!viewer.has_session());
+        *viewer.current.lock() = Some(fixture());
+        assert!(viewer.has_session());
+        {
+            let mut current = viewer.current.lock();
+            let link = current.as_mut().unwrap();
+            link.last_contact -= crate::server::share::LEASE + Duration::from_secs(1);
+        }
+        assert!(!viewer.has_session());
+        viewer
+            .current
+            .lock()
+            .as_mut()
+            .unwrap()
+            .update(&mut json!({"phase":"pending","revision":1}));
+        assert!(viewer.has_session());
+        viewer.current.lock().take();
+        assert!(!viewer.has_session());
+    }
+
     #[test]
     fn keys_are_ephemeral_and_never_forwarded() {
-        let device = RemoteDevice {
-            id: "test".into(),
-            name: "".into(),
-            url: "https://example.invalid".into(),
-            token: "fixture".into(),
-            note: "".into(),
-        };
-        let mut l = Link {
-            ui: Uuid::new_v4(),
-            session: Uuid::new_v4(),
-            device,
-            revision: 0,
-            grant: None,
-            last_frame: None,
-            paused: false,
-            changing: false,
-            readonly: false,
-        };
+        let mut l = fixture();
         let grant = Uuid::new_v4();
         let mut r = json!({"revision":1,"phase":"watching","ai_key":grant});
         l.update(&mut r);
@@ -356,17 +391,7 @@ mod handoff {
             token: "fixture".into(),
             note: String::new(),
         };
-        let mut link = Link {
-            ui: Uuid::new_v4(),
-            session: Uuid::new_v4(),
-            device,
-            revision: 0,
-            grant: None,
-            last_frame: None,
-            paused: false,
-            changing: false,
-            readonly: false,
-        };
+        let mut link = Link::new(Uuid::new_v4(), device);
         let mut host = Session::new(link.session, "fixture".into(), false);
         let screen = Screen {
             monitor: 0,

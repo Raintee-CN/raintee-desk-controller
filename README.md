@@ -6,6 +6,32 @@ LingKong 是一款面向 AI 助手的桌面远控程序。它通过模型上下�
 
 **作者** Raintee　·　**平台** Windows　·　**许可证** [MIT](LICENSE)
 
+**[下载 Windows x64 安装版](https://github.com/Raintee-CN/raintee-desk-controller/releases/latest)**　·　[查看 v0.8.0 发布说明](https://github.com/Raintee-CN/raintee-desk-controller/releases/tag/v0.8.0)
+
+## 安装与自动更新
+
+从 v0.8.0 起，Desktop、MCP 和 CLI 由同一个 Windows 安装包管理。首次安装需要手动运行安装包。建议在主控机和被控机上分别安装。
+
+1. 在系统托盘中退出旧版灵控，关闭正在运行的 CLI 和 AI 助手的灵控 MCP 进程。
+2. 从 [GitHub Releases](https://github.com/Raintee-CN/raintee-desk-controller/releases/latest) 下载并运行文件名以 `windows-x64-setup.exe` 结尾的安装包。首次安装可用 `Get-FileHash` 与同一版本的 `SHA256SUMS.txt` 比对。自动更新使用 Tauri 签名，当前安装包没有 Windows Authenticode 证书签名。
+3. 打开新版。程序独立安装，继续使用原有设置、设备列表和隐私规则。从便携版迁移时，在「安全护栏」中重新复制 MCP 配置，更新助手中的路径。如果给 CLI 设置过路径，也要改到新目录。之后的就地升级无需再改路径。
+
+**更新入口在工作台顶栏的版本号。** 安装版启动后自动检查一次，随后每 6 小时复查。发现正式版后会在后台下载。弹窗显示更新说明、速度和进度，允许取消或稍后安装。也可以手动检查并选择下载。便携版和源码构建仅支持检查与查看下载地址。
+
+桌面端从 GitHub Releases 的 `latest.json` 读取版本信息，用内置公钥校验安装包和签名中的版本号。验签失败会丢弃下载，无法连接更新源时可继续使用原版本。仅在用户确认后安装。观屏、接管、等待授权或演练中会暂时禁止安装。
+
+安装前先保存工作、结束会话和 CLI 任务。更新会重启桌面端，空闲的 MCP 进程会退出。更新完成后重新启动 AI 助手。如果有文件一直被占用，安装器将中止，关闭占用程序后重试。
+
+### 恢复上一版
+
+从安装版升级时，安装器会备份上一版的三个程序及 WebView2 加载库。写入失败时会尝试自动恢复。首次安装没有上一版备份。新版本若无法正常启动，在退出所有灵控进程后，从安装目录打开 PowerShell 并运行以下脚本。
+
+~~~powershell
+.\Restore-Previous.ps1
+~~~
+
+脚本只恢复程序文件和安装标记，保留设备、配置和飞行记录。Windows 的「已安装的应用」列表可能仍显示安装器登记的版本，请以打开后工作台显示的版本为准。
+
 ## AI 如何操作桌面
 
 接入支持 MCP 的 AI 助手后，你可以直接用自然语言描述任务。
@@ -20,14 +46,14 @@ AI 助手可以先查询窗口列表，定位记事本，再通过截图确认�
 
 **本机使用无需启动中继服务。** 首次运行时，灵控默认以本机为操作目标。
 
-1. 将 `lingkong.exe` 和 `lingkong-mcp.exe` 放在同一目录，启动 `lingkong.exe`。
+1. 安装并打开 LingKong Desktop。
 2. 打开「安全护栏」，在「MCP 客户端一键接入配置」中点击「复制 JSON」。
 3. 将 `lingkong` 配置合并到 AI 助手的 MCP 设置中，重新加载工具列表。该配置通过标准输入输出（stdio）启动 `lingkong-mcp.exe`。
 4. 首次连接时，可以让 AI 只列出本机当前可见的窗口，确认它能够读取桌面状态。
 
 ## 连接两台电脑
 
-**两端都使用 v0.7.0，并同步更新主控端的 MCP 和 CLI。** 升级时先从托盘退出旧版本，替换程序后重新启动 AI 助手的 MCP 进程。旧版远程调用缺少本次共享授权，无法直接控制新版被控端。
+实时观屏和人工接管要求两端至少使用 v0.7.0。建议两端使用同一正式版。旧版远程调用缺少本次共享授权，无法直接控制新版被控端。
 
 在「设备互联 → 高级/中继设置」中选择一种连接方式。
 
@@ -92,6 +118,15 @@ node --experimental-strip-types --test src/lib/components/remoteInput.test.mjs
 ~~~
 
 双机验收可先打开一个空白记事本。确认拒绝共享后没有画面，仅观屏时不能输入。重新授权后让 AI 输入一行测试文字，在主控端接管并添加一行，再交还 AI。检查 AI 能读取新内容，且未重复之前的操作。最后断开连接，确认双方均停止共享。
+
+## 构建签名发行版
+
+维护者使用 Windows x64 GNU 工具链、PowerShell 7.2 或更高版本，以及支持 `signer sign --app-version` 的 Tauri CLI 2。发行版由 [构建脚本](client/release/build.ps1) 统一打包。签名时仅在本机使用 Windows 当前用户加密保存的密钥，工作区仅包含公钥。编译普通开发版不需要签名密钥。
+
+1. 同步 Cargo 工作区、前端和 Tauri 版本，更新 [发布说明](client/release/notes.md)。
+2. 在仓库根目录执行 `pwsh -File .\client\release\build.ps1`。脚本在 `client/target/publish/v<版本号>/` 生成安装包、分离签名、`latest.json` 和 `SHA256SUMS.txt`。用相同版本的 Tauri Updater 验证安装包，并确认篡改字节、伪造版本都会被拒绝。
+3. 将这四份文件一同上传到对应 GitHub Release 草稿，核对标签和校验值后发布为最新正式版。不要改动生成的文件名或发布地址。保留原公钥，以便已安装客户端验证后续版本。
+4. 发布后在客户端目录执行 `cargo test --locked -p lingkong --bin lingkong updates::tests::verify_published_package -- --ignored --exact`。这个测试模拟旧版本查询正式更新源，下载安装包并验签，不会执行安装。
 
 ## 项目结构
 

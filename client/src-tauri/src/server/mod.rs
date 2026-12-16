@@ -1,5 +1,7 @@
 pub mod dispatcher;
 mod focus;
+mod installation;
+pub use installation::InstallGuard;
 pub mod mcp_schema;
 pub mod share;
 mod sharing_api;
@@ -42,6 +44,26 @@ pub struct ServerCtx {
     pub auth_token: Arc<String>,
     pub host: Arc<share::Host>,
     pub viewer: Arc<viewer::Viewer>,
+    mutations: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl ServerCtx {
+    fn control_active(&self) -> bool {
+        self.state.is_active_fast() || self.state.is_synthetic_busy() || self.viewer.has_session()
+    }
+
+    /// Advisory UI status only. Installation must acquire and retain begin_install().
+    pub fn updates_busy(&self) -> bool {
+        self.control_active()
+            || self.host.session.try_lock().is_none_or(|s| s.is_some())
+            || self.host.operation.try_lock().is_err()
+            || self.host.capture.try_lock().is_err()
+            || self.mutations.try_write().is_err()
+    }
+
+    pub fn begin_install(&self) -> Result<InstallGuard, &'static str> {
+        InstallGuard::acquire(&self.mutations, &self.host, || self.control_active())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -753,6 +775,7 @@ pub fn spawn_http_daemon(
         auth_token,
         host: Arc::default(),
         viewer: Arc::new(viewer::Viewer::new()),
+        mutations: Arc::default(),
     };
     ctx.app.manage(ctx.clone());
     share::watchdog(ctx.clone());
@@ -795,6 +818,10 @@ pub fn spawn_http_daemon(
             .route("/api/shutdown", post(api_shutdown))
             .route("/api/frame", get(api_read_frame))
             .route("/mcp", post(mcp_http_handler))
+            .layer(middleware::from_fn_with_state(
+                ctx.mutations.clone(),
+                installation::permit_request,
+            ))
             .layer(middleware::from_fn_with_state(
                 ctx.clone(),
                 require_bearer_auth,

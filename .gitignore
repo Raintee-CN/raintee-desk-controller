@@ -85,3 +85,20 @@ credentials.*
 id_rsa*
 id_ecdsa*
 id_ed25519*
+
+# Release tooling, deliberately scoped to source scripts only
+!/client/release/
+/client/release/*
+!/client/release/build.ps1
+!/client/release/verify.ps1
+!/client/release/notes.md
+*.sig
+*.key.*
+*.key
+*.minisign
+*.dpapi
+*.secret
+*.password
+*.backup
+*.nsis.zip
+*.msi

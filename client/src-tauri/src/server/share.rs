@@ -11,7 +11,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 pub const FRAME_AGE: Duration = Duration::from_millis(1800);
-const LEASE: Duration = Duration::from_secs(6);
+pub(super) const LEASE: Duration = Duration::from_secs(6);
 const DECISION: Duration = Duration::from_secs(35);
 pub const NOTICE: &str = "share-notice";
 

@@ -10,6 +10,19 @@ use std::time::{Duration, Instant};
 
 const LOCAL_DAEMON_BASE: &str = "http://127.0.0.1:19828";
 
+fn update_lock() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    Ok(executable.with_file_name(".lingkong-update.lock"))
+}
+
+fn check_installation() -> Result<()> {
+    anyhow::ensure!(
+        !update_lock()?.try_exists().unwrap_or(true),
+        "灵控正在更新，请等待安装完成。"
+    );
+    Ok(())
+}
+
 fn read_relay_url() -> Option<String> {
     fs::read_to_string(app_data_dir().join("config.json"))
         .ok()
@@ -129,6 +142,7 @@ async fn ensure_local_daemon_running(client: &Client) -> Result<String> {
         }
     }
 
+    check_installation()?;
     if let Some(gui_exe) = locate_gui_daemon_exe() {
         let _ = Command::new(gui_exe)
             .arg("--background")
@@ -711,8 +725,28 @@ async fn desktop_call(client: &Client, mut req: Value, tool: &str) -> Result<Val
     Ok(value)
 }
 
+// Keep blocking stdio off the command loop. The installer can now ask an
+// idle MCP bridge to exit without killing a process by its executable name.
+// Finish any in-flight command before dropping the channel.
+fn next_command(
+    input: &std::sync::mpsc::Receiver<String>,
+    lock: &std::path::Path,
+) -> Option<String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    while !lock.try_exists().unwrap_or(true) {
+        match input.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => return (!lock.try_exists().unwrap_or(true)).then_some(line),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    check_installation()?;
+    let lock = update_lock()?;
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(4)
@@ -724,14 +758,23 @@ async fn main() -> Result<()> {
 
     let _ = ensure_local_daemon_running(&client).await;
 
-    let stdin = io::stdin();
+    let (tx, input) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("mcp-input".into())
+        .spawn(move || {
+            for line in io::stdin()
+                .lock()
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
     let mut stdout = io::stdout();
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    while let Some(line) = next_command(&input, &lock) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -891,6 +934,21 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_lock_stops_reading_before_queued_commands() {
+        let lock = std::env::temp_dir().join(format!("lk-mcp-update-{}.lock", std::process::id()));
+        let (tx, input) = std::sync::mpsc::channel();
+        tx.send("first".into()).unwrap();
+        assert_eq!(next_command(&input, &lock).as_deref(), Some("first"));
+        let marker = std::fs::File::create_new(&lock).unwrap();
+        tx.send("stale".into()).unwrap();
+        drop(tx);
+        let command = next_command(&input, &lock);
+        drop(marker);
+        std::fs::remove_file(lock).unwrap();
+        assert_eq!(command, None);
+    }
 
     fn device(id: &str, name: &str) -> RemoteDevice {
         RemoteDevice {

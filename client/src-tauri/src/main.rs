@@ -3,6 +3,7 @@
 mod demo;
 mod relay_client;
 mod server;
+mod updates;
 mod win_overlay;
 
 use serde::Serialize;
@@ -70,6 +71,9 @@ fn wake_existing_instance() {
 }
 
 fn main() {
+    if updates::installer_running() {
+        return;
+    }
     enable_per_monitor_dpi_v2();
 
     let start_background = std::env::args().any(|a| a == "--background" || a == "--minimized");
@@ -99,12 +103,20 @@ fn main() {
     let token_for_setup = auth_token.clone();
 
     use server::share::{share_decide, share_notice};
+    use updates::{update_cancel, update_check, update_download, update_install, update_status};
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::UpdateService::new())
         .manage(AuthTokenState(auth_token))
         .invoke_handler(tauri::generate_handler![
             get_daemon_auth,
             share_notice,
-            share_decide
+            share_decide,
+            update_status,
+            update_check,
+            update_download,
+            update_cancel,
+            update_install
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -282,6 +294,7 @@ fn main() {
                 token_for_setup,
                 DAEMON_PORT,
             );
+            updates::schedule(app.handle().clone());
 
             Ok(())
         })

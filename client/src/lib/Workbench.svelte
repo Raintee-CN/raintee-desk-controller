@@ -5,6 +5,7 @@
   import { DesktopView } from "./remote.svelte";
   import type { ShareAction } from "./sharing";
   import RemotePanel from "./components/RemotePanel.svelte";
+  import UpdatePanel from "./components/UpdatePanel.svelte";
   import ViewportPanel from "./components/ViewportPanel.svelte";
   import GuardTab from "./components/GuardTab.svelte";
   import DevicesTab from "./components/DevicesTab.svelte";
@@ -266,7 +267,8 @@
     <div class="min-w-0 flex items-center gap-3.5">
       <div class="w-3.5 h-3.5 rounded-full bg-[#FF6A1A] shadow-[0_0_12px_#FF6A1A]"></div>
       <h1 class="shrink-0 text-base font-semibold tracking-tight text-white">LingKong 灵控中枢</h1>
-      <span class="px-2 py-0.5 text-[10px] rounded bg-white/6 text-[#94A3B8]">v0.7.0</span>
+      <UpdatePanel locked={remote.locked}
+        sessionActive={snapshot.active || isRunningDemo || (!!remote.device && !["offline", "ended"].includes(remote.view.phase))} />
       {#if remote.device}
         <span class="text-xs text-[#67E8F9] truncate max-w-48">{remote.pinNote || "远程桌面"}</span>
       {:else}

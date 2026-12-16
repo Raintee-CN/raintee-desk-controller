@@ -10,6 +10,19 @@ use std::time::{Duration, Instant};
 
 const LOCAL_DAEMON_BASE: &str = "http://127.0.0.1:19828";
 
+fn update_lock() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    Ok(executable.with_file_name(".lingkong-update.lock"))
+}
+
+fn check_installation() -> Result<()> {
+    anyhow::ensure!(
+        !update_lock()?.try_exists().unwrap_or(true),
+        "灵控正在更新，请等待安装完成。"
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RemoteDevice {
     id: String,
@@ -128,6 +141,7 @@ async fn ensure_local_daemon(client: &Client) -> Result<String> {
             return Ok(tok);
         }
     }
+    check_installation()?;
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             let gui = dir.join("lingkong.exe");
@@ -364,7 +378,7 @@ async fn call_cua_tool(
 
 fn print_help() {
     println!(
-        r#"LingKong 灵控命令行工具 (v0.7.0)
+        r#"LingKong 灵控命令行工具 (v{})
 
 用法:
   lingkong-cli [全局选项] <子命令> [参数...]
@@ -402,7 +416,8 @@ fn print_help() {
   lingkong-cli connect <识别码> <验证码> --name 公司台式机
   lingkong-cli mouse click 500 500 --space normalized_1000
   lingkong-cli type "你好，来自灵控 CLI"
-"#
+"#,
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -416,7 +431,15 @@ fn take_opt_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String> 
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    check_installation()?;
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        raw_args.first().map(String::as_str),
+        Some("-V" | "--version")
+    ) {
+        println!("lingkong-cli {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if raw_args.is_empty() || matches!(raw_args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return Ok(());
@@ -477,7 +500,7 @@ async fn main() -> Result<()> {
                     serde_json::to_string_pretty(&json!({ "local": info, "roster": roster }))?
                 );
             } else {
-                println!("LingKong 灵控 v0.7.0");
+                println!("LingKong 灵控 v{}", env!("CARGO_PKG_VERSION"));
                 println!(
                     "  本机识别码   : {}",
                     info["device_id"].as_str().unwrap_or("-")

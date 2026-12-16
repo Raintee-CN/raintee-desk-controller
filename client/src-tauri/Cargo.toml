@@ -9,6 +9,8 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 lingkong-core = { path = "../crates/lingkong-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -26,3 +28,6 @@ uuid.workspace = true
 chrono.workspace = true
 base64.workspace = true
 flate2.workspace = true
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
