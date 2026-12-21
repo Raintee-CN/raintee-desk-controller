@@ -1,0 +1,24 @@
+[package]
+name = "lingkong-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lingkongd"
+path = "src/main.rs"
+
+[dependencies]
+lingkong-session = { path = "../lingkong-session" }
+lingkong-mcp = { path = "../lingkong-mcp" }
+axum.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

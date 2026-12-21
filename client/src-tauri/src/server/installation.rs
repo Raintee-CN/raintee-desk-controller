@@ -1,4 +1,4 @@
-//! Installation is exclusive with both ends of a control session. Checks and
+//! Installation and relay setup are exclusive with both ends of a control session. Checks and
 //! downloads do not take this guard and remain available during a session.
 use super::share::Host;
 use axum::{
@@ -12,7 +12,7 @@ use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard, RwLock};
 
-const BUSY: &str = "请先结束本机操作、演练和远程共享，待当前请求完成后重试。";
+const BUSY: &str = "请先结束桌面操作、共享或 SSH 会话，并离开 SSH 工作台后重试。";
 
 /// Retain all locks until process exit. Dropping on any failed install allows
 /// requests and tray actions again, without a separate state reset.
@@ -33,7 +33,7 @@ impl InstallGuard {
         // after a user had switched to a different session.
         let guard = Self {
             _mutations: mutations.clone().try_write_owned().map_err(|_| BUSY)?,
-            // Tray demos, native consent, and blocking captures can outlive HTTP handlers.
+            // Native consent and blocking captures can outlive HTTP handlers.
             _operation: host.operation.clone().try_lock_owned().map_err(|_| BUSY)?,
             _capture: host.capture.clone().try_lock_owned().map_err(|_| BUSY)?,
         };
@@ -57,7 +57,7 @@ pub(super) async fn permit_request(
     let Ok(_guard) = mutations.try_read() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok":false,"error":"客户端正在更新，请在重启后重试。"})),
+            Json(json!({"ok":false,"error":"客户端正在更新或保存中继设置，请稍后重试。"})),
         )
             .into_response();
     };
@@ -89,9 +89,9 @@ mod tests {
         let request = requests.try_read().unwrap();
         assert!(start().is_err());
         drop(request);
-        let demo = host.operation.try_lock().unwrap();
+        let operation = host.operation.try_lock().unwrap();
         assert!(start().is_err());
-        drop(demo);
+        drop(operation);
         let capture = host.capture.try_lock().unwrap();
         assert!(start().is_err());
         drop(capture);

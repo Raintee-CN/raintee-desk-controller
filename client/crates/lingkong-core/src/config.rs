@@ -129,7 +129,12 @@ pub fn load_settings() -> Option<PersistedSettings> {
 pub fn save_settings(settings: &PersistedSettings) -> Result<()> {
     let path = settings_path();
     let json = serde_json::to_string_pretty(settings)?;
-    fs::write(path, json)?;
+    // Stage beside the target so a failed save leaves the previous file intact.
+    let tmp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    if let Err(err) = fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

@@ -4,7 +4,7 @@ import type { AiFocus, ManualInput, ShareAction, ViewState } from "./sharing";
 import type { RemoteDevice } from "./types";
 
 type Reply = Partial<ViewState> & {
-  ok: boolean; error?: string; code?: string; revision: number; localPause?: boolean;
+  ok: boolean; hidden?: boolean; attached?: boolean; recovering?: boolean; error?: string; code?: string; revision: number; localPause?: boolean;
 };
 
 function initial(): ViewState {
@@ -44,14 +44,24 @@ export class DesktopView {
       monitor: this.view.monitor, frame: this.view.frame, ...more });
   }
 
-  private disconnect(reason: string, failed = false) {
+  private disconnect(reason: string, failed = false, stop = false) {
     this.generation++;
     this.clearPicture();
-    if (this.link) this.closing = this.send("stop").catch(() => {});
+    if (this.link) this.closing = this.send(stop ? "stop" : "detach").catch(() => {});
     this.link = "";
     this.code = "";
     this.pinNote = "";
     Object.assign(this.view, { message: reason, busy: false, phase: failed ? "offline" : "ended", follow: false });
+  }
+
+  private hidePreview() {
+    if (!this.link) return;
+    const follow = this.view.follow;
+    this.disconnect("已停止预览。");
+    if (follow) {
+      this.device = "";
+      this.view.follow = true;
+    }
   }
 
   local(follow = false) {
@@ -60,7 +70,7 @@ export class DesktopView {
     this.view.follow = follow;
   }
 
-  async open(id: string, follow = false, monitor = 0) {
+  async open(id: string, follow = false, monitor = 0, attach = false) {
     if (this.locked) return;
     if (!id || id === "local") return this.local(follow);
     if (this.link && this.device === id) {
@@ -77,11 +87,16 @@ export class DesktopView {
       const [data] = await Promise.all([api.listDevices(), this.closing]);
       if (gen !== this.generation) return;
       const device = data.roster?.devices?.find((item: RemoteDevice) => item.id === id);
-      if (!device) return this.disconnect("设备未配对，请在设备互联中重新连接。", true);
+      if (!device) return this.disconnect("设备未配对，请在「桌面远控」中重新连接。", true);
       this.view.device = device.name || id;
       this.link = crypto.randomUUID();
-      const reply = await this.send("open");
+      const reply = await this.send(attach ? "attach" : "open");
       if (gen !== this.generation) return;
+      if (attach && reply.attached === false) {
+        this.link = "";
+        this.local(true);
+        return;
+      }
       if (!reply.ok) return this.disconnect(reply.error || "申请失败", true);
       this.apply(reply);
       await this.stream(gen);
@@ -91,6 +106,15 @@ export class DesktopView {
   }
 
   private apply(reply: Reply, started = 0) {
+    if (reply.transport && (reply.revision == null || reply.revision >= this.revision)) {
+      const { transport, lanMs, offerLan, routeNote, cloudPair } = reply;
+      Object.assign(this.view, { transport, lanMs, offerLan, routeNote, cloudPair });
+    }
+    if (reply.recovering) {
+      this.clearPicture();
+      this.view.message = "网络波动，正在恢复画面…";
+      return;
+    }
     if (!reply.phase || reply.revision < this.revision) return;
     if (reply.revision !== this.revision) {
       this.clearPicture();
@@ -99,6 +123,7 @@ export class DesktopView {
     }
     const view = this.view;
     view.phase = reply.phase;
+    if (reply.trusted != null) view.trusted = reply.trusted;
     this.code = reply.code || "";
     view.readOnly = Boolean(reply.readOnly || reply.localPause);
     view.activity = reply.activity || "";
@@ -130,21 +155,29 @@ export class DesktopView {
     let slow = 0;
     while (gen === this.generation) {
       if (document.hidden) {
-        this.disconnect("窗口已隐藏，已停止共享。");
+        this.hidePreview();
         return;
       }
       const start = performance.now();
       const monitor = this.view.monitor;
       const reply = await this.send("frame", { width });
       if (gen !== this.generation) return;
+      if (reply.hidden) return this.hidePreview();
       if (monitor !== this.view.monitor) continue;
       if (!reply.ok) return this.disconnect(reply.error || "共享已断开", true);
       this.apply(reply, start);
       const elapsed = performance.now() - start;
       if (elapsed > 1800 && ++slow >= 2) return this.disconnect("连续画面超时，已停止共享。", true);
       if (elapsed < 1800) slow = 0;
-      if (elapsed > 260) width = Math.max(800, width - 160);
+      if (reply.recovering || elapsed >= 400) width = 640;
+      else if (elapsed > 260) width = Math.max(640, width - 160);
       else if (elapsed < 110) width = Math.min(1280, width + 80);
+      // V3 consumes a bounded push stream from the native viewer. A pending
+      // read sleeps until a frame is ready, without a remote request per frame.
+      if (this.view.transport === "lan" || this.view.transport === "relay") {
+        await wait(1);
+        continue;
+      }
       const interval = this.view.phase === "pending" ? 360 : this.view.phase === "manual" ? 100 : 135;
       await wait(Math.max(8, interval - elapsed));
     }
@@ -152,7 +185,7 @@ export class DesktopView {
 
   async action(action: ShareAction) {
     if (action === "local") return this.local();
-    if (action === "stop") return this.disconnect("已停止共享。重新连接需要对方再次同意。");
+    if (action === "stop") return this.disconnect("已停止共享。", false, true);
     if (action === "retry") {
       const target = this.device;
       this.disconnect("");
@@ -170,6 +203,10 @@ export class DesktopView {
       else if (action === "release") this.disconnect("未能确认释放，已断开共享。", true);
       else this.feedback(reply.error);
     } catch {
+      if (action === "lan" || action === "relay") {
+        if (gen === this.generation) this.feedback("未能切换线路，当前连接继续使用。");
+        return;
+      }
       if (gen === this.generation) this.disconnect("未能确认控制状态，已断开共享。", true);
     } finally {
       if (gen === this.generation) {
@@ -237,7 +274,7 @@ export class DesktopView {
   }
 
   private focus(item?: AiFocus) {
-    if (!item || item.source !== this.source) return;
+    if (document.hidden || !item || item.source !== this.source) return;
     if (this.locked || !this.view.follow) {
       this.pinNote = item.device === (this.device || "local") ? "" : "AI 目标已切换至 " + (item.device === "local" ? "本机" : item.device);
       return;
@@ -245,7 +282,7 @@ export class DesktopView {
     this.pinNote = "";
     if (item.device === "local") {
       if (this.device) this.local(true);
-    } else if (item.device !== this.device) void this.open(item.device, true, item.monitor ?? 0);
+    } else if (item.device !== this.device) void this.open(item.device, true, item.monitor ?? 0, true);
     else if (item.monitor != null) this.monitor(item.monitor, true);
   }
 
@@ -259,7 +296,7 @@ export class DesktopView {
   mount() {
     let disposed = false;
     const closed = listen("viewer-closed", () => {
-      if (this.link) this.disconnect("主控窗口已关闭，已停止共享。");
+      this.hidePreview();
     }).catch(() => undefined);
     const unlisten = listen<AiFocus>("ai-focus", (event) => this.observe(event.payload)).catch(() => undefined);
     const sync = async () => {
@@ -278,15 +315,22 @@ export class DesktopView {
     void sync();
     const poll = setInterval(sync, 1800);
     const hide = () => {
-      if (document.hidden && this.device && this.link) this.disconnect("已停止观屏。重新连接需要对方再次同意。");
+      if (document.hidden) this.hidePreview();
+      else if (!this.link && this.view.follow && !this.device) {
+        this.focus(this.sources.find((item) => item.source === this.source));
+      }
     };
+    window.addEventListener("focus", hide);
+    const shown = listen("viewer-visible", hide).catch(() => undefined);
     document.addEventListener("visibilitychange", hide);
     return () => {
       disposed = true;
       void closed.then((fn) => fn?.());
+      void shown.then((fn) => fn?.());
       void unlisten.then((fn) => fn?.());
       clearInterval(poll);
       document.removeEventListener("visibilitychange", hide);
+      window.removeEventListener("focus", hide);
       this.disconnect("");
     };
   }

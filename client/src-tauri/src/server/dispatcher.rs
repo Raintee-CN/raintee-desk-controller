@@ -88,7 +88,7 @@ pub async fn execute_tool(
         let mut slot = ctx.host.session.lock();
         if caller.is_remote {
             let Some(session) = slot.as_mut() else {
-                return ToolDispatchResponse::err("请先在主控端申请观屏并由被控端授权");
+                return ToolDispatchResponse::err("共享已结束，请检查目标设备和连接状态");
             };
             if let Err(reason) = session.allow_ai(key, name, &args) {
                 return ToolDispatchResponse::err(reason);
@@ -804,7 +804,7 @@ async fn run_tool(
                 "list_sessions" => {
                     let sessions = state.recorder.list_sessions(limit);
                     ToolDispatchResponse::success(
-                        format!("共找到 {} 条飞行记录会话", sessions.len()),
+                        format!("共找到 {} 条本机会话记录", sessions.len()),
                         json!({ "sessions": sessions }),
                     )
                 }

@@ -259,7 +259,9 @@ pub async fn move_mouse(
         Ok(())
     }
     .await;
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    if smooth {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
     res
 }
 

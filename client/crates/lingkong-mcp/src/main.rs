@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use lingkong_mcp::ssh::{self, DESKTOP_BASE as LOCAL_DAEMON_BASE, Mode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,8 +8,6 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-const LOCAL_DAEMON_BASE: &str = "http://127.0.0.1:19828";
 
 fn update_lock() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
@@ -177,15 +176,16 @@ async fn ensure_local_daemon_running(client: &Client) -> Result<String> {
 fn device_manage_tool_schema() -> Value {
     json!({
         "name": "cua_device_manage",
-        "description": "多设备互联管理：支持通过「识别码 + 6位数字临时验证码」一键连接远程电脑（action='connect'），也支持列出设备、切换目标、测速或移除设备。",
+        "description": "远程桌面可使用 connect 配对后直接调用工具。已信任的主控会按需后台连接，无需打开观屏窗口。遇到用户暂停或接管时停止操作。使用 route 查询当前实时共享的线路和局域网可达性。由 AI 判断是否选择 lan 直连或 relay 中继，尊重用户已选线路。多设备互联管理：支持通过「识别码 + 6位数字临时验证码」一键连接远程电脑（action='connect'），也支持列出设备、切换目标、测速或移除设备。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "connect", "use", "add", "remove", "ping"],
+                    "enum": ["list", "connect", "use", "add", "remove", "ping", "route"],
                     "description": "connect 通过识别码+6位验证码连接并切换目标，list 列出设备，use 切换目标，add 添加设备，remove 移除，ping 测速"
                 },
+                "route": { "type":"string","enum":["status","lan","relay","auto"],"description":"action=route 时，status 查询，lan 选择可用直连，relay 使用中继，auto 在已验证直连可用时优先直连" },
                 "device_code": { "type": "string", "description": "对方设备识别码（支持六位数字）" },
                 "pin": { "type": "string", "description": "对方屏幕显示的 6 位数字临时验证码" },
                 "device_id": { "type": "string", "description": "目标设备 ID 或别名（'local' 表示切回本机）" },
@@ -225,6 +225,30 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
     };
     let previous = roster.active_device_id.clone();
 
+    if action == "route" {
+        let result: Result<Value> = async {
+            let target = resolve_device(&roster, args["device_id"].as_str())?
+                .context("请指定已配对的远程设备")?;
+            let token = read_local_auth_token().context(VIEW_REQUIRED)?;
+            let response = client
+                .post(format!("{LOCAL_DAEMON_BASE}/api/view-route"))
+                .bearer_auth(token)
+                .json(
+                    &json!({"device":target.id,"route":args["route"].as_str().unwrap_or("status")}),
+                )
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Value>()
+                .await?;
+            Ok(response)
+        }
+        .await;
+        let data = result.unwrap_or_else(
+            |_| json!({"ok":false,"error":"无法获取线路，请确认目标设备与观屏状态"}),
+        );
+        return json!({"isError":data["ok"]!=true,"content":[{"type":"text","text":data.to_string()}]});
+    }
     let (is_err, text, data) = match action {
         "list" => {
             let safe_devices: Vec<Value> = roster
@@ -317,7 +341,9 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
                         .unwrap_or_else(|| code.clone());
                     Ok((url, pin, name, Some(code)))
                 } else {
-                    Err(anyhow::anyhow!("请先在设备互联中设置中继地址"))
+                    Err(anyhow::anyhow!(
+                        "请先在「系统设置 → 中继与连接」中设置中继地址"
+                    ))
                 }
             } else {
                 let url = args
@@ -477,7 +503,8 @@ async fn handle_device_manage(client: &Client, args: &Value) -> Value {
         return json!({"isError":true,"content":[{"type":"text","text":"无法保存设备列表，请检查设备设置。"}]});
     }
     if !is_err
-        && (matches!(action, "use" | "connect") || previous != roster.active_device_id)
+        && roster.active_device_id == "local"
+        && previous != roster.active_device_id
         && resolve_device(&roster, None).is_ok()
         && let Some(token) = read_local_auth_token()
         && let Some(event) = focus_notice(&roster.active_device_id, "cua_device_manage", None)
@@ -524,7 +551,7 @@ fn resolve_device<'a>(
             .filter(|d| d.name.eq_ignore_ascii_case(target));
         let d = by_alias
             .next()
-            .context("未找到目标设备，请先检查灵控「设备互联」中的设备列表。")?;
+            .context("未找到目标设备，请先检查灵控「桌面远控」中的设备列表。")?;
         anyhow::ensure!(by_alias.next().is_none(), "别名重复，请指定设备 ID。");
         d
     };
@@ -576,8 +603,7 @@ async fn report_focus(client: &Client, local_token: &str, event: Value) {
         .await;
 }
 
-const VIEW_REQUIRED: &str =
-    "远程桌面尚未获准共享。请等待用户在灵控桌面确认共享，不要自动重试。用户确认后先重新截图。";
+const VIEW_REQUIRED: &str = "无法获得远程桌面会话，请检查本机灵控版本、配对凭据和被控端信任状态。";
 const PAUSED: &str =
     "AI 输入已暂停。请停止操作，勿自动重试或自行恢复。等待用户交还控制权后，先重新截图再继续任务。";
 
@@ -593,22 +619,56 @@ async fn approved_session(
     local_token: &str,
     remote: &RemoteDevice,
     explicit: Option<&str>,
-) -> Result<String> {
-    // Only the authenticated local desktop can provide an already-approved
+    finish: bool,
+) -> Result<Option<(String, bool)>> {
+    // Only the authenticated local desktop broker can obtain a trusted
     // session. Never use a session from the model or forward one after a re-pair.
     let response = client
         .post(format!("{LOCAL_DAEMON_BASE}/api/view-key"))
         .timeout(Duration::from_secs(15))
         .bearer_auth(local_token)
-        .json(&json!({"device":remote.id}))
+        .json(&json!({"device":remote.id,"background":true,"finish":finish}))
         .send()
         .await
         .context(VIEW_REQUIRED)?;
     let status = response.status();
-    let grant = response.json::<ViewGrant>().await.context(VIEW_REQUIRED)?;
+    let data = response.json::<Value>().await.context(VIEW_REQUIRED)?;
+    if finish && status.is_success() && data["ok"] == true && data["finished"] == true {
+        return Ok(None);
+    }
+    let v3 = data["v3"] == true;
+    let grant = serde_json::from_value::<ViewGrant>(data).context(VIEW_REQUIRED)?;
     anyhow::ensure!(!grant.error.as_deref().is_some_and(is_paused), PAUSED);
     anyhow::ensure!(status.is_success(), VIEW_REQUIRED);
-    validate_grant(grant, remote, &load_roster()?, explicit)
+    if !grant.ok {
+        // Only expose messages generated by the local broker, never a remote body.
+        let message = match grant.error.as_deref() {
+            Some("鉴权失败，请检查远程开关和配对信息") => {
+                "远程验证失败，请使用当前验证码重新配对，并检查被控端连接设置。"
+            }
+            Some("被控端未信任此主控，无法后台连接") => {
+                "被控端尚未信任这台主控。可在被控端「免确认连接」中指定一次可信主控，或使用已有的人工授权观屏。"
+            }
+            Some("后台调用需要两端升级至 v0.17.2") => {
+                "后台调用需要两端至少安装 v0.17.2。旧版仍可先在桌面观屏。"
+            }
+            Some("被控端仅允许观屏" | "被控端只同意观屏") => "被控端仅允许观屏。",
+            Some("请先结束上一个观屏会话") => "另一台设备正在共享，未切换操作目标。",
+            Some("被控端未允许后台连接或已在共享") => {
+                "被控端当前不接受后台连接，请检查已有共享或暂停状态。"
+            }
+            Some("共享已结束，请检查被控端状态") => {
+                "已停止共享，请等待用户恢复连接。"
+            }
+            Some("无法连接被控端，请检查网络") => "无法连接被控端，请检查网络。",
+            _ => VIEW_REQUIRED,
+        };
+        anyhow::bail!(message);
+    }
+    Ok(Some((
+        validate_grant(grant, remote, &load_roster()?, explicit)?,
+        v3,
+    )))
 }
 
 fn validate_grant(
@@ -673,28 +733,45 @@ async fn desktop_call(client: &Client, mut req: Value, tool: &str) -> Result<Val
         .map(|value| value.as_u64().context("无效的显示器编号。"))
         .transpose()?;
     let notice = focus_notice(device, tool, monitor).context("未知工具或显示器编号无效。")?;
-    let local_token = if remote.is_some() {
-        read_local_auth_token().context(VIEW_REQUIRED)?
-    } else {
-        ensure_local_daemon_running(client).await?
-    };
-    report_focus(client, &local_token, notice).await;
+    let local_token = ensure_local_daemon_running(client).await?;
 
     req.as_object_mut()
         .context("无效的 MCP 请求")?
         .remove("lingkong_session");
-    let (base, token) = if let Some(d) = remote {
-        req["lingkong_session"] =
-            Value::String(approved_session(client, &local_token, d, explicit).await?);
-        (d.url.as_str(), d.token.as_str())
+    let post = if let Some(d) = remote {
+        let finish = tool == "cua_session_control"
+            && req
+                .pointer("/params/arguments/action")
+                .and_then(Value::as_str)
+                == Some("stop");
+        let Some((grant, v3)) = approved_session(client, &local_token, d, explicit, finish).await?
+        else {
+            return Ok(
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{"isError":false,"content":[{"type":"text","text":"后台桌面会话已结束。"}]}}),
+            );
+        };
+        report_focus(client, &local_token, notice).await;
+        req["lingkong_session"] = Value::String(grant);
+        if v3 {
+            client
+                .post(format!("{LOCAL_DAEMON_BASE}/api/view-mcp"))
+                .bearer_auth(&local_token)
+                .json(&json!({"device":d.id,"rpc":req}))
+        } else {
+            client
+                .post(format!("{}/mcp", d.url))
+                .bearer_auth(&d.token)
+                .json(&req)
+        }
     } else {
-        (LOCAL_DAEMON_BASE, local_token.as_str())
+        report_focus(client, &local_token, notice).await;
+        client
+            .post(format!("{LOCAL_DAEMON_BASE}/mcp"))
+            .bearer_auth(&local_token)
+            .json(&req)
     };
-    let response = client
-        .post(format!("{base}/mcp"))
-        .bearer_auth(token)
+    let response = post
         .header("X-LingKong-Caller", local_caller_name())
-        .json(&req)
         .send()
         .await
         .context("无法连接目标设备，请检查连接状态。")?;
@@ -725,6 +802,26 @@ async fn desktop_call(client: &Client, mut req: Value, tool: &str) -> Result<Val
     Ok(value)
 }
 
+// SSH never enters desktop_call. No active device, view-session credential,
+// or forwarded MCP request can select an SSH destination.
+async fn ssh_tool_call(req: &Value, call: impl AsyncFnOnce(Value) -> Result<Value>) -> Value {
+    let args = req
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let (error, text) = match call(args).await {
+        Ok(data) => (
+            data["code"].as_i64().is_some_and(|code| code != 0),
+            data.to_string(),
+        ),
+        Err(err) => (true, err.to_string()),
+    };
+    json!({
+        "jsonrpc":"2.0", "id":req["id"],
+        "result":{"isError":error,"content":[{"type":"text","text":text}]}
+    })
+}
+
 // Keep blocking stdio off the command loop. The installer can now ask an
 // idle MCP bridge to exit without killing a process by its executable name.
 // Finish any in-flight command before dropping the channel.
@@ -747,6 +844,7 @@ fn next_command(
 async fn main() -> Result<()> {
     check_installation()?;
     let lock = update_lock()?;
+    let mode = Mode::discover().await?;
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(4)
@@ -755,8 +853,6 @@ async fn main() -> Result<()> {
         .no_proxy()
         .build()
         .context("Failed to create HTTP client")?;
-
-    let _ = ensure_local_daemon_running(&client).await;
 
     let (tx, input) = std::sync::mpsc::sync_channel(0);
     std::thread::Builder::new()
@@ -835,6 +931,11 @@ async fn main() -> Result<()> {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } })
             }
             "prompts/list" => json!({ "jsonrpc": "2.0", "id": id, "result": { "prompts": [] } }),
+            // A static standalone catalog also lets MCP initialize before the
+            // service starts. Calls always verify the live service and grant.
+            "tools/list" if mode == Mode::Web => json!({
+                "jsonrpc": "2.0", "id": id, "result": { "tools": [ssh::schema()] }
+            }),
             "tools/list" => {
                 match ensure_local_daemon_running(&client).await {
                     Ok(token) => {
@@ -867,6 +968,9 @@ async fn main() -> Result<()> {
                                             }
                                         }
                                         arr.push(device_manage_tool_schema());
+                                        if ssh::available().await {
+                                            arr.push(ssh::schema());
+                                        }
                                     }
                                     val
                                 }
@@ -896,7 +1000,17 @@ async fn main() -> Result<()> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if tool_name == "cua_device_manage" {
+                if tool_name == "lingkong_ssh" {
+                    ssh_tool_call(&req, async |args| {
+                        mode.call(args, read_local_auth_token).await
+                    })
+                    .await
+                } else if mode == Mode::Web {
+                    json!({
+                        "jsonrpc":"2.0", "id":id,
+                        "error":{"code":-32602, "message":"Web 模式仅支持 lingkong_ssh。"}
+                    })
+                } else if tool_name == "cua_device_manage" {
                     let args = req
                         .pointer("/params/arguments")
                         .cloned()
@@ -934,6 +1048,35 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ssh_tools_call_never_uses_view_grants_or_remote_routing() {
+        let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":"lingkong_ssh","arguments":{"action":"status"}},
+            "lingkong_session":"unused"});
+        let response = ssh_tool_call(&request, async |args| {
+            assert_eq!(args, json!({"action":"status"}));
+            Ok(json!({"ok":true,"phase":"manual"}))
+        })
+        .await;
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"]["isError"], false);
+        assert!(!response.to_string().contains("unused"));
+        let response = ssh_tool_call(&request, async |_| anyhow::bail!("已暂停")).await;
+        assert_eq!(response["result"]["isError"], true);
+        assert_eq!(response["result"]["content"][0]["text"], "已暂停");
+        let response = ssh_tool_call(&request, async |_| {
+            Ok(json!({"ok":true,"task":"disk","code":124,"output":"partial"}))
+        })
+        .await;
+        assert_eq!(response["result"]["isError"], true);
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("partial")
+        );
+    }
 
     #[test]
     fn install_lock_stops_reading_before_queued_commands() {

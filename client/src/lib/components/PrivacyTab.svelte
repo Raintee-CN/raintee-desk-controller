@@ -1,104 +1,84 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { api } from "../api";
   import type { PrivacyRule, WindowEntry } from "../types";
-
-  let {
-    enabled,
-    rules,
-    windows,
-    onToggleEnabled,
-    onAddRule,
-    onRemoveRule,
-    onRefresh,
-  }: {
-    enabled: boolean;
-    rules: PrivacyRule[];
-    windows: WindowEntry[];
-    onToggleEnabled: (en: boolean) => void;
-    onAddRule: (pattern: string) => void;
-    onRemoveRule: (pattern: string) => void;
-    onRefresh: () => void;
+  let { enabled, onToggleEnabled }: {
+    enabled: boolean; onToggleEnabled: (enabled: boolean) => Promise<boolean>;
   } = $props();
+  let rules = $state<PrivacyRule[]>([]);
+  let windows = $state<WindowEntry[]>([]);
+  let pattern = $state("");
+  let expanded = $state(false);
+  let busy = $state(false);
+  let error = $state("");
 
-  let newRulePattern = $state("");
-
-  function submitRule() {
-    const p = newRulePattern.trim();
-    if (!p) return;
-    onAddRule(p);
-    newRulePattern = "";
+  async function readWindows() {
+    if (busy || !expanded) return;
+    busy = true;
+    error = "";
+    try {
+      const result = await api.callTool("cua_window_manage", { action: "list" });
+      if (!result.data?.windows) error = result.text || "无法读取窗口列表。";
+      else if (expanded) windows = result.data.windows;
+    } catch { error = "无法读取窗口列表。"; }
+    finally { busy = false; }
   }
+  async function change(action: "add" | "remove" | "list", value?: string) {
+    if (busy || (action === "add" && !value?.trim())) return;
+    busy = true;
+    error = "";
+    try {
+      const result = await api.callTool("cua_privacy_shield", { action, pattern: value?.trim() });
+      if (!result.data?.rules) { error = result.text || "无法更新隐私规则。"; return; }
+      rules = result.data.rules;
+      if (action === "add") pattern = "";
+    } catch { error = "无法访问隐私规则。"; }
+    finally { busy = false; }
+    if (expanded) await readWindows();
+  }
+  onMount(() => { void change("list"); });
 </script>
 
-<div class="p-3.5 rounded-lg bg-[#1B2230] border border-white/8 space-y-3">
-  <label class="flex items-center justify-between cursor-pointer">
-    <span class="font-medium text-white">启用敏感窗口自动马赛克与禁点护盾</span>
-    <input
-      type="checkbox"
-      checked={enabled}
-      onchange={(e) => onToggleEnabled((e.target as HTMLInputElement).checked)}
-      class="accent-[#FF6A1A]"
-    />
-  </label>
-
-  <div class="flex gap-2">
-    <input
-      type="text"
-      bind:value={newRulePattern}
-      placeholder="输入窗口标题或进程关键词，如 记事本 / Bitwarden"
-      onkeydown={(e) => e.key === "Enter" && submitRule()}
-      class="flex-1 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/12 text-white placeholder:text-slate-500 focus:outline-none focus:border-[#FF6A1A]"
-    />
-    <button
-      onclick={submitRule}
-      class="px-3 py-1.5 rounded bg-[#FF6A1A] hover:bg-[#FF7D33] text-white font-medium cursor-pointer"
-    >
-      添加规则
-    </button>
-  </div>
-
-  <div class="flex flex-wrap gap-1.5 pt-1">
-    {#each rules as rule}
-      <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#10141D] border border-white/10 text-[#E2E8F0]">
-        {rule.pattern}
-        <button
-          onclick={() => onRemoveRule(rule.pattern)}
-          class="text-slate-400 hover:text-red-400 cursor-pointer"
-          title="移除规则"
-        >
-          ×
-        </button>
-      </span>
+<section class="card stack">
+  <h3 class="title">隐私规则</h3>
+  <label class="choice"><input type="checkbox" checked={enabled}
+    onchange={async (e) => {
+        const input = e.currentTarget;
+        if (!await onToggleEnabled(input.checked)) input.checked = enabled;
+      }} />自动打码并保护敏感窗口</label>
+  <form class="line" onsubmit={(e) => { e.preventDefault(); void change("add", pattern); }}>
+    <input class="field" bind:value={pattern} aria-label="隐私规则关键词" placeholder="窗口标题或进程关键词" />
+    <button class="btn" disabled={busy || !pattern.trim()}>添加规则</button>
+  </form>
+  <div class="line wrap">
+    {#each rules as rule (rule.id)}
+      <button class="btn compact" disabled={busy} aria-label={"移除规则 " + rule.pattern}
+        onclick={() => change("remove",rule.pattern)}><span class="clip">{rule.pattern}</span> ×</button>
     {/each}
   </div>
-</div>
-
-<div class="p-3.5 rounded-lg bg-[#1B2230] border border-white/8 space-y-2">
-  <div class="flex items-center justify-between">
-    <span class="font-medium text-white">当前可见桌面窗口状态</span>
-    <button onclick={onRefresh} class="text-[#8C97A8] hover:text-white cursor-pointer">
-      刷新列表
-    </button>
-  </div>
-  <div class="space-y-1.5 max-h-64 overflow-y-auto">
-    {#each windows as w}
-      <div class="flex items-center justify-between gap-2 p-2 rounded bg-[#11151E] border border-white/6">
-        <div class="min-w-0">
-          <div class="truncate text-white/90">{w.title}</div>
-          <div class="text-[10px] text-[#64748B] truncate">{w.process_name} · PID {w.pid}</div>
+  {#if error}<p class="alert" role="alert">{error}</p>{/if}
+  <details class="divider" ontoggle={(e) => {
+    expanded = e.currentTarget.open;
+    if (expanded) void readWindows(); else windows = [];
+  }}>
+    <summary>高级选项 · 从可见窗口添加</summary>
+    <div class="stack inset">
+      <div class="line between"><span class="soft">{windows.length} 个窗口</span>
+        <button class="btn compact" disabled={busy} onclick={readWindows}>刷新列表</button></div>
+      {#each windows as item}
+        <div class="line between">
+          <span class="clip">{item.title || item.process_name}<br/><span class="soft">{item.process_name} · PID {item.pid}</span></span>
+          {#if item.is_privacy_protected}
+            <span class="pill good">已保护</span>
+          {:else}
+            <button class="btn compact" disabled={busy} onclick={() => change("add", item.title.slice(0,12) || item.process_name)}>设为隐私</button>
+          {/if}
         </div>
-        {#if w.is_privacy_protected}
-          <span class="shrink-0 px-2 py-0.5 rounded bg-[#FF6A1A]/20 text-[#FF9852] text-[10px] font-medium">
-            已打码保护
-          </span>
-        {:else}
-          <button
-            onclick={() => onAddRule(w.title.slice(0, 12))}
-            class="shrink-0 px-2 py-0.5 rounded bg-white/6 hover:bg-white/14 text-[#94A3B8] text-[10px] cursor-pointer"
-          >
-            设为隐私
-          </button>
-        {/if}
-      </div>
-    {/each}
-  </div>
-</div>
+      {/each}
+    </div>
+  </details>
+</section>
+<style>
+  details .inset { margin-top: 12px; }
+  .btn { max-width: 100%; }
+</style>

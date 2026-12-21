@@ -10,7 +10,7 @@ use std::{
     sync::LazyLock,
     time::{Duration, Instant},
 };
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 const MAX_SOURCES: usize = 8;
 const EXPIRY: Duration = Duration::from_secs(60);
@@ -123,16 +123,7 @@ pub async fn report(
     }
     let entry = HISTORY.lock().observe(notice, Instant::now());
     if let Some(entry) = entry {
-        if entry.notice.device != "local" {
-            if let Some(w) = ctx.app.get_webview_window("main") {
-                if !w.is_visible().unwrap_or(true) {
-                    let _ = w.show();
-                }
-                if w.is_minimized().unwrap_or(false) {
-                    let _ = w.unminimize();
-                }
-            }
-        }
+        // Activity updates are advisory. Never raise or restore the desktop.
         let _ = ctx.app.emit_to("main", "ai-focus", entry);
     }
     StatusCode::NO_CONTENT

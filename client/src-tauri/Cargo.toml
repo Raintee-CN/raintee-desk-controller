@@ -8,6 +8,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 lingkong-core = { path = "../crates/lingkong-core" }
+lingkong-session = { path = "../crates/lingkong-session" }
 tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 semver = "1"
@@ -23,11 +24,12 @@ tower-http.workspace = true
 reqwest.workspace = true
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
+ring = "0.17"
 windows.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 base64.workspace = true
-flate2.workspace = true
+lingkong-protocol = { path = "../../shared/lingkong-protocol" }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }

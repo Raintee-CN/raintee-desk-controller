@@ -9,6 +9,13 @@
   let statusText = $state("待命");
   let actionCount = $state(0);
   let glowIntensity = $state(0.88);
+  const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let reduced = $state(motion.matches);
+  let full = $state(false);
+  let showKeys = $state(false);
+  const detailed = $derived(active && mode !== "idle" && full && !reduced);
+  const edges = { controlling: "var(--theme-primary)", thinking: "var(--theme-info)",
+    yielded: "var(--theme-warning)", blocked: "var(--theme-danger)", idle: "transparent" };
   let keystrokeLabel = $state<string | null>(null);
   let blockedAutoHideTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -26,16 +33,18 @@
   let tether = { active: false, sx: 0, sy: 0, cx: 0, cy: 0 };
   let keystrokeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  // Event-driven rAF handle: 0% GPU/CPU consumption while Idle!
   let rafId = 0;
 
   function scheduleRender() {
-    if (rafId === 0) {
+    if (detailed && rafId === 0) {
       rafId = requestAnimationFrame(renderFrame);
     }
   }
 
   function applySnapshot(snap: SessionSnapshot) {
+    full = snap.hud_full === true;
+    showKeys = full && snap.hud_keys === true;
+    if (!showKeys || !snap.active) keystrokeLabel = null;
     active = snap.active;
     mode = snap.mode;
     statusText = snap.status_text;
@@ -60,7 +69,7 @@
 
   function renderFrame(now: number) {
     rafId = 0;
-    if (!canvasEl) return;
+    if (!detailed || !canvasEl) return;
     const ctx = canvasEl.getContext("2d");
     if (!ctx) return;
 
@@ -191,7 +200,7 @@
     }
 
     // Continue animating only while active or effects remain
-    if (isVisualActive || trail.length > 0 || ripples.length > 0 || tether.active) {
+    if (mode === "thinking" || mode === "controlling" || trail.length > 0 || ripples.length > 0 || tether.active) {
       rafId = requestAnimationFrame(renderFrame);
     }
   }
@@ -247,19 +256,31 @@
     }
   });
 
+  $effect(() => {
+    if (!detailed || !canvasEl) return;
+    const canvas = canvasEl;
+    function resize() {
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.round(window.innerWidth * dpr);
+      canvas.height = Math.round(window.innerHeight * dpr);
+      scheduleRender();
+    }
+    resize();
+    window.addEventListener("resize", resize);
+    return () => {
+      window.removeEventListener("resize", resize);
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+      trail.length = ripples.length = 0;
+      tether.active = false;
+    };
+  });
+
   onMount(() => {
     let unlistenFn: (() => void) | null = null;
-
-    const resizeCanvas = () => {
-      if (!canvasEl) return;
-      const dpr = window.devicePixelRatio || 1;
-      canvasEl.width = Math.round(window.innerWidth * dpr);
-      canvasEl.height = Math.round(window.innerHeight * dpr);
-      scheduleRender();
-    };
-    resizeCanvas();
-    window.addEventListener("resize", resizeCanvas);
-
+    const updateMotion = () => { reduced = motion.matches; };
+    motion.addEventListener("change", updateMotion);
+    let receivedSnapshot = false;
     api.monitors()
       .then((d) => {
         if (d.monitors && d.monitors.length > 0) {
@@ -271,7 +292,7 @@
 
     api.health()
       .then((d) => {
-        if (d.snapshot) applySnapshot(d.snapshot);
+        if (d.snapshot && !receivedSnapshot) applySnapshot(d.snapshot);
       })
       .catch(() => {});
 
@@ -279,25 +300,26 @@
       const payload = ev.payload;
       const now = performance.now();
       if (payload.event === "session_changed") {
+        receivedSnapshot = true;
         applySnapshot(payload.snapshot);
       } else if (payload.event === "monitor_changed") {
         monOriginX = payload.origin_x;
         monOriginY = payload.origin_y;
-        resizeCanvas();
+        scheduleRender();
       } else if (payload.event === "cursor_moved") {
         cursorPhysX = payload.x;
         cursorPhysY = payload.y;
-        if (payload.smooth || mode === "controlling") {
+        if (detailed && (payload.smooth || mode === "controlling")) {
           trail.push({ x: payload.x, y: payload.y, ts: now });
           if (trail.length > 36) trail.shift();
         }
         scheduleRender();
-      } else if (payload.event === "mouse_ripple") {
+      } else if (payload.event === "mouse_ripple" && detailed) {
         cursorPhysX = payload.x;
         cursorPhysY = payload.y;
         ripples.push({ x: payload.x, y: payload.y, kind: payload.kind, born: now });
         scheduleRender();
-      } else if (payload.event === "drag_tether") {
+      } else if (payload.event === "drag_tether" && detailed) {
         tether = {
           active: payload.active,
           sx: payload.start_x,
@@ -306,7 +328,7 @@
           cy: payload.cur_y,
         };
         scheduleRender();
-      } else if (payload.event === "keystroke_toast") {
+      } else if (payload.event === "keystroke_toast" && showKeys && active) {
         keystrokeLabel = payload.label;
         if (keystrokeTimer) clearTimeout(keystrokeTimer);
         keystrokeTimer = setTimeout(() => {
@@ -326,41 +348,21 @@
     });
 
     return () => {
-      if (rafId) cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", resizeCanvas);
+      motion.removeEventListener("change", updateMotion);
+      if (keystrokeTimer) clearTimeout(keystrokeTimer);
+      if (blockedAutoHideTimer) clearTimeout(blockedAutoHideTimer);
       if (unlistenFn) unlistenFn();
     };
   });
 </script>
 
 <div class="fixed inset-0 pointer-events-none overflow-hidden bg-transparent">
-  {#if active && mode !== "idle"}
-    <div
-      class="fixed inset-0 pointer-events-none transition-all duration-300 {animClass}"
-      style={borderStyle}
-    ></div>
-
-    {#if mode === "controlling"}
-      <div
-        class="fixed top-0 left-0 w-64 h-64 pointer-events-none"
-        style="background: radial-gradient(circle at top left, rgba(255,112,24,{0.32 * glowIntensity}), transparent 70%);"
-      ></div>
-      <div
-        class="fixed top-0 right-0 w-64 h-64 pointer-events-none"
-        style="background: radial-gradient(circle at top right, rgba(255,112,24,{0.32 * glowIntensity}), transparent 70%);"
-      ></div>
-      <div
-        class="fixed bottom-0 left-0 w-64 h-64 pointer-events-none"
-        style="background: radial-gradient(circle at bottom left, rgba(255,112,24,{0.32 * glowIntensity}), transparent 70%);"
-      ></div>
-      <div
-        class="fixed bottom-0 right-0 w-64 h-64 pointer-events-none"
-        style="background: radial-gradient(circle at bottom right, rgba(255,112,24,{0.32 * glowIntensity}), transparent 70%);"
-      ></div>
-    {/if}
+  {#if detailed}
+    <div class="fixed inset-0 pointer-events-none {animClass}" style={borderStyle}></div>
+    <canvas bind:this={canvasEl} class="fixed inset-0 w-full h-full pointer-events-none"></canvas>
+  {:else if active && mode !== "idle"}
+    <div class="fixed inset-0 pointer-events-none" style:border={"2px solid " + edges[mode]}></div>
   {/if}
-
-  <canvas bind:this={canvasEl} class="fixed inset-0 w-full h-full pointer-events-none"></canvas>
 
   {#if active && mode !== "idle"}
     <div class="fixed bottom-14 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2.5 pointer-events-none">
@@ -381,7 +383,7 @@
           </span>
         {/if}
         <span class="w-px h-3.5 bg-white/15"></span>
-        <span class="text-[11px] text-[#94A3B8]">连按 Esc 中断</span>
+        <span class="text-[11px] text-[#94A3B8]">连按两次 Esc 中断</span>
       </div>
     </div>
   {/if}

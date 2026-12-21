@@ -1,141 +1,85 @@
 <script lang="ts">
-  import type { SomElement } from "../types";
+  import { api } from "../api";
+  import type { SessionSnapshot } from "../types";
+  import DeskIcon from "./DeskIcon.svelte";
 
-  let {
-    overlayMode = $bindable<"none" | "grid" | "som">("none"),
-    drawCursor = $bindable(true),
-    previewSrc,
-    previewMeta,
-    somElements,
-    isCapturing,
-    isRunningDemo,
-    onCapture,
-    onStartDemo,
-    onSessionAction,
-    onClickSom,
-  }: {
-    overlayMode: "none" | "grid" | "som";
-    drawCursor: boolean;
-    previewSrc: string | null;
-    previewMeta: string;
-    somElements: SomElement[];
-    isCapturing: boolean;
-    isRunningDemo: boolean;
-    onCapture: () => void;
-    onStartDemo: () => void;
-    onSessionAction: (action: string, text?: string) => void;
-    onClickSom: (tagId: number) => void;
+  let {snapshot, available, overlayMode, drawCursor, follow, onFollow, onConnect}: {
+    snapshot: SessionSnapshot; available: boolean; overlayMode: "none" | "grid" | "som";
+    drawCursor: boolean; follow: boolean; onFollow: () => void; onConnect: () => void;
   } = $props();
+  let image = $state("");
+  let captured = $state("");
+  let error = $state("");
+  let capturing = $state(false);
+  async function capture() {
+    if (capturing) return;
+    error = "";
+    capturing = true;
+    try {
+      const result = await api.callTool("cua_screenshot", {
+        monitor: 0, format: "webp", max_width: 1440, draw_cursor: drawCursor, overlay: overlayMode,
+      });
+      if (!result.image_base64) {
+        error = result.text || "截图失败，请稍后重试。";
+        return;
+      }
+      image = "data:" + (result.image_mime || "image/webp") + ";base64," + result.image_base64;
+      captured = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    } catch {
+      error = "无法访问本机截图服务。";
+    } finally {
+      capturing = false;
+    }
+  }
 </script>
-
-<section class="w-[62%] border-r border-white/8 p-5 flex flex-col gap-4 min-h-0">
-  <div class="flex flex-wrap items-center justify-between gap-2 bg-[#181E2A] p-3 rounded-lg border border-white/8">
-    <div class="flex items-center gap-2">
-      <button
-        onclick={onStartDemo}
-        disabled={isRunningDemo}
-        class="px-3.5 py-2 rounded-md bg-[#FF6A1A] hover:bg-[#FF7D33] disabled:opacity-50 text-white text-xs font-semibold shadow-sm transition cursor-pointer"
-      >
-        {isRunningDemo ? "正在执行全屏演练…" : "开始全流程光效演练"}
-      </button>
-      <button
-        onclick={() => onSessionAction("start", "🟠 灵控已接管鼠标 · 屏幕边缘泛起呼吸橙光")}
-        class="px-3 py-2 rounded-md bg-[#222A3A] hover:bg-[#2B3548] text-xs text-white/90 transition cursor-pointer"
-      >
-        开启橙光接管
-      </button>
-      <button
-        onclick={() => onSessionAction("thinking", "🔍 灵控正在观察屏幕并规划路径")}
-        class="px-3 py-2 rounded-md bg-[#222A3A] hover:bg-[#2B3548] text-xs text-[#67E8F9] transition cursor-pointer"
-      >
-        切换思考蓝光
-      </button>
-      <button
-        onclick={() => onSessionAction("pause", "⏸ 人工暂停接管 · 琥珀光效待命")}
-        class="px-3 py-2 rounded-md bg-[#222A3A] hover:bg-[#2B3548] text-xs text-[#FCD34D] transition cursor-pointer"
-      >
-        模拟暂停礼让
-      </button>
-      <button
-        onclick={() => onSessionAction("stop")}
-        class="px-3 py-2 rounded-md bg-[#222A3A] hover:bg-[#2B3548] text-xs text-slate-300 transition cursor-pointer"
-      >
-        释放控制权
+<section class="preview" aria-label="本机桌面预览">
+  <header class="line between wrap">
+    <div class="line">
+      <DeskIcon name="screen" size={18} />
+      <h2 class="title">本机桌面预览</h2>
+      {#if image}<span class="soft">截图 · {captured}</span>{/if}
+    </div>
+    <div class="line">
+      {#if image}<button class="btn compact flat" onclick={() => image = ""}>清除</button>{/if}
+      <button class="btn" disabled={!available || capturing} onclick={capture}>
+        <DeskIcon name="camera" />{capturing ? "截图中…" : image ? "重新截图" : "本机截图"}
       </button>
     </div>
+  </header>
+  <div class="stage" class:empty={!image}>
+    {#if image}
+      <img src={image} alt="本机最近一次手动截图" />
+    {:else}
+      <div class="blank">
+        <span class="tile"><DeskIcon name="screen" size={23} /></span>
+        <h3>连接远程设备</h3>
+        <p class="note">输入对方的识别码和临时验证码，或从已配对设备中选择观屏。对方授权后，实时画面会显示在这里。</p>
+        <button class="btn primary" onclick={onConnect}>输入识别码</button>
+      </div>
+    {/if}
   </div>
-
-  <div class="flex-1 bg-[#0D1017] rounded-lg border border-white/10 flex flex-col min-h-0 overflow-hidden">
-    <div class="px-3.5 py-2.5 border-b border-white/8 bg-[#151A24] flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2 text-xs">
-        <span class="font-medium text-white/90">大模型视觉截图监视器</span>
-        <div class="flex rounded-md bg-[#0D1017] p-0.5 border border-white/8">
-          <button
-            onclick={() => { overlayMode = "none"; onCapture(); }}
-            class="px-2.5 py-1 rounded text-xs transition cursor-pointer {overlayMode === 'none' ? 'bg-[#263042] text-white font-medium' : 'text-[#8C97A8] hover:text-white'}"
-          >
-            纯净 + AI准星
-          </button>
-          <button
-            onclick={() => { overlayMode = "grid"; onCapture(); }}
-            class="px-2.5 py-1 rounded text-xs transition cursor-pointer {overlayMode === 'grid' ? 'bg-[#263042] text-[#67E8F9] font-medium' : 'text-[#8C97A8] hover:text-white'}"
-          >
-            坐标网格 Grid
-          </button>
-          <button
-            onclick={() => { overlayMode = "som"; onCapture(); }}
-            class="px-2.5 py-1 rounded text-xs transition cursor-pointer {overlayMode === 'som' ? 'bg-[#263042] text-[#FF8C42] font-medium' : 'text-[#8C97A8] hover:text-white'}"
-          >
-            智能元素编号 SoM
-          </button>
-        </div>
-        <label class="flex items-center gap-1.5 ml-2 text-[#94A3B8] cursor-pointer">
-          <input type="checkbox" bind:checked={drawCursor} onchange={onCapture} class="accent-[#FF6A1A]" />
-          绘制特殊光标
-        </label>
-      </div>
-
-      <button
-        onclick={onCapture}
-        disabled={isCapturing}
-        class="px-3 py-1 rounded bg-white/10 hover:bg-white/16 text-xs text-white font-medium transition cursor-pointer"
-      >
-        {isCapturing ? "采集中…" : "抓取显示器截图"}
-      </button>
-    </div>
-
-    <div class="flex-1 relative flex items-center justify-center p-3 overflow-auto bg-[#0A0D13]">
-      {#if previewSrc}
-        <img
-          src={previewSrc}
-          alt="Annotated LingKong Screenshot"
-          class="max-w-full max-h-full object-contain rounded border border-white/10 shadow-lg"
-        />
-      {:else}
-        <div class="text-xs text-[#64748B]">尚未采集画面，点击右上角「抓取显示器截图」即可预览</div>
-      {/if}
-    </div>
-
-    <div class="px-3.5 py-2 border-t border-white/8 bg-[#141923] text-[11px] text-[#94A3B8] truncate">
-      {previewMeta}
-    </div>
-  </div>
-
-  {#if overlayMode === "som" && somElements.length > 0}
-    <div class="max-h-24 overflow-y-auto bg-[#161B26] rounded-lg border border-white/8 p-2.5">
-      <div class="text-[11px] text-[#8C97A8] mb-1.5">
-        点击下方 UIAutomation 服务端直筛控件可直接测试 `cua_click_element(tag_id)`：
-      </div>
-      <div class="flex flex-wrap gap-1.5">
-        {#each somElements as el}
-          <button
-            onclick={() => onClickSom(el.tag_id)}
-            class="px-2 py-0.5 rounded bg-[#202737] hover:bg-[#FF6A1A]/25 border border-white/10 text-[11px] text-[#E2E8F0] transition cursor-pointer tabular-nums"
-          >
-            [{el.tag_id}] {el.role} {el.name || "(无标题)"}
-          </button>
-        {/each}
-      </div>
-    </div>
-  {/if}
+  <footer class="line between">
+    <p class="note clip" role="status" class:alert={!!error}>
+      {error || (snapshot.active ? snapshot.status_text : !available ? "正在连接本机服务…" :
+        image ? "当前为静态截图，点击重新截图可刷新。" : follow ? "AI 切换到远程设备时自动跟随。" : "已关闭自动跟随。")}
+    </p>
+    <button role="switch" aria-checked={follow} class="btn flat" onclick={onFollow}>跟随 AI <i></i></button>
+  </footer>
 </section>
+<style>
+  .preview { flex: 1; min-height: 0; margin: 16px; display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--theme-line); border-radius: 10px; background: var(--surface-card); }
+  header, footer { padding: 12px 16px; }
+  footer { padding-block: 9px; }
+  .stage { min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; flex: 1; background: var(--surface-video); overflow: auto; }
+  .empty { padding: 16px; background-image: radial-gradient(var(--theme-line) .75px, transparent 1px); background-size: 20px 20px; }
+  img { width: 100%; height: 100%; object-fit: contain; }
+  .blank { width: min(342px,100%); background: var(--page-bg); }
+  .blank h3 { font-size: 16px; font-weight: 650; }
+  .blank button { margin-top: 5px; padding-inline: 18px; }
+  i { display: block; width: 28px; height: 16px; border-radius: 12px; background: var(--surface-hover); padding: 3px; }
+  i::after { content: ""; display: block; background: var(--text-main); width: 10px; height: 10px; border-radius: 50%; }
+  [aria-checked="true"] i { background: var(--theme-primary); }
+  [aria-checked="true"] i::after { margin-left: auto; background: var(--theme-inverse); }
+  @media (max-width: 1120px) { .preview { margin: 12px; } }
+  @media (max-width: 720px) { .blank { padding: 12px; gap: 5px; } .blank .tile { display: none; } }
+</style>

@@ -8,8 +8,27 @@
 
 # Keep local relay settings and deployment files out of the server tree.
 /server/*
-!/server/server.py
-!/server/requirements.txt
+!/server/Cargo.toml
+!/server/Cargo.lock
+!/server/README.md
+!/server/src/
+/server/src/*
+!/server/src/*.rs
+!/server/tests/
+/server/tests/*
+!/server/tests/interop.py
+!/server/packaging/
+/server/packaging/*
+!/server/packaging/migrate.sh
+!/server/packaging/lingkong-relay.service.in
+!/shared/
+/shared/*
+!/shared/lingkong-protocol/
+/shared/lingkong-protocol/*
+!/shared/lingkong-protocol/Cargo.toml
+!/shared/lingkong-protocol/src/
+/shared/lingkong-protocol/src/*
+!/shared/lingkong-protocol/src/*.rs
 
 # Client sources and build manifests
 /client/*
@@ -19,6 +38,8 @@
 !/client/Cargo.toml
 !/client/Cargo.lock
 !/client/index.html
+!/client/web.html
+!/client/vite.web.config.ts
 !/client/package.json
 !/client/pnpm-lock.yaml
 !/client/pnpm-workspace.yaml
@@ -90,6 +111,11 @@ id_ed25519*
 !/client/release/
 /client/release/*
 !/client/release/build.ps1
+!/client/release/build-web.py
+!/client/release/test-web.py
+!/client/release/test-display.py
+!/client/release/test-relay-setup.py
+!/client/release/test-workbench.py
 !/client/release/verify.ps1
 !/client/release/notes.md
 *.sig
@@ -102,3 +128,18 @@ id_ed25519*
 *.backup
 *.nsis.zip
 *.msi
+# The SSH helper ships only reviewed Go sources and dependency metadata.
+!/client/ssh/
+/client/ssh/*
+!/client/ssh/*.go
+!/client/ssh/go.mod
+!/client/ssh/go.sum
+ssh-profiles.json
+*.pub
+*.openssh
+*.kdb
+*.p8
+*.jks
+*.p7b
+known_hosts*
+*.pk8

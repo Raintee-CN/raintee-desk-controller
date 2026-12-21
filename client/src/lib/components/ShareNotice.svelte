@@ -28,20 +28,21 @@
     !notice ? "正在核实共享状态" :
     notice.phase === "pending" ? "收到桌面共享申请" :
     notice.phase === "requesting" ? "对方申请手动接管" :
-    notice.phase === "manual" ? "对方正在手动控制" :
-    notice.phase === "paused" ? "正在共享 · 操作已暂停" :
-    notice.readOnly ? "正在共享 · 仅观屏" : "正在共享 · AI 可操作",
+    notice.phase === "manual" ? "手动控制中" :
+    notice.phase === "paused" ? "共享已暂停操作" :
+    notice.readOnly ? "仅观屏" : "AI 可操作",
   );
+  const compact = $derived(Boolean(notice && notice.phase !== "pending" && notice.phase !== "requesting"));
   const detail = $derived(
     unavailable ? "状态暂时不可用。关闭窗口可停止共享。" :
     problem ? problem :
     !notice ? "尚未取得当前共享信息。" :
-    notice.phase === "pending" ? "请与对方核对上方代码。仅向可信设备共享桌面。" :
-    notice.phase === "requesting" ? "AI 已暂停。允许后，对方可直接操作你的键盘和鼠标。" :
+    notice.phase === "pending" ? "本次可转局域网直连" :
+    notice.phase === "requesting" ? "允许后可操作键鼠" :
     notice.localPause ? "对方仍能看到桌面。恢复后 AI 可以继续操作。" :
     notice.phase === "paused" ? "对方仍能看到桌面，等待主控端恢复。" :
     notice.readOnly ? "对方可查看桌面和窗口列表，不能操作键鼠。" :
-    notice.activity || "共享期间可随时暂停控制或停止共享。",
+    notice.activity || "共享期间碰鼠标不会暂停，连按两次 Esc 可随时停止共享。",
   );
 
   async function refresh() {
@@ -71,7 +72,7 @@
     version++;
     try {
       await invoke("share_decide", { decision: current.decision, action });
-      notice = null;
+      if (action === "stop") notice = null;
       problem = "";
     } catch {
       problem = "未能完成操作，请确认当前共享状态。";
@@ -108,16 +109,25 @@
   });
 </script>
 
-<main aria-label="本机桌面共享授权" aria-busy={pending}>
+<main class:compact aria-label="本机桌面共享授权" aria-busy={pending}>
   <div class="heading">
-    <h1 aria-live="polite"><span class="dot"></span>{title}</h1>
-    {#if notice}<span class="check">核对码 <b>{notice.code}</b></span>{/if}
+    <h1 aria-live="polite" title={detail}>
+      <span class="dot" class:paused={notice?.phase === "paused"}></span>
+      {compact && (unavailable || problem) ? "共享状态异常" : title}
+    </h1>
+    {#if notice && !compact}
+      <span class="check">核对码 <b>{notice.code}</b></span>
+    {/if}
   </div>
   {#if notice}
-    <p class="peer">对方自报名称 <bdi dir="auto">{peer}</bdi></p>
-  {/if}
-  <p class="description" class:warning={unavailable || Boolean(problem)}>{detail}</p>
-  {#if notice}
+    {#if !compact}
+      <div class="info" class:warning={unavailable || Boolean(problem)}>
+        {#if !unavailable && !problem}
+          <bdi dir="auto" title={"对方自报名称 " + peer}>{peer}</bdi>
+        {/if}
+        <span>{detail}</span>
+      </div>
+    {/if}
     {#key notice.decision}
       <div class="actions">
         {#if notice.phase === "pending"}
@@ -147,59 +157,63 @@
         {/if}
       </div>
     {/key}
+  {:else}
+    <p class="info">{detail}</p>
   {/if}
 </main>
 
 <style>
   main {
-    --canvas: var(--surface-card, #171f2d);
-    --elevated: var(--surface-elevated, #263144);
-    --line: var(--theme-line, #ffffff20);
-    --ink: var(--text-main, #f3f5fa);
-    --muted: var(--text-muted, #b4c1d6);
-    --accent: var(--theme-primary, #ff8849);
-    --on-accent: #22140b;
-    --focus: #8ed4ff;
-    --danger: #ffa5ad;
-    --danger-tint: #ff63701a;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
     min-height: 100vh;
-    background: var(--canvas);
-    color: var(--ink);
-    padding: 11px 14px 12px;
+    display: grid;
+    gap: 5px;
+    padding: 8px 10px;
+    background: var(--surface-card);
+    border-top: 2px solid var(--theme-primary);
+    color: var(--text-main);
+    align-content: center;
     font-size: 12px;
-    line-height: 18px;
-    border-top: 3px solid var(--accent);
+    line-height: 17px;
   }
-  .heading, h1, .peer, .check, .actions { display: flex; align-items: center; gap: 8px; }
-  .heading { justify-content: space-between; flex-wrap: wrap; }
-  h1 { font-size: 15px; font-weight: 650; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
-  .check { padding: 3px 9px; background: var(--elevated); border-radius: 6px; color: var(--muted); }
-  .check b { font: 700 15px var(--mono-font, Consolas, monospace); letter-spacing: .07em; color: var(--ink); }
-  .peer, .description { color: var(--muted); }
-  .peer { white-space: nowrap; }
-  bdi { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
-  .warning { color: var(--danger); }
-  .actions { margin-top: auto; flex-wrap: wrap; padding-top: 3px; }
+  .heading, h1, .check, .info, .actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .heading, .info { justify-content: space-between; }
+  h1 { font-size: 13px; line-height: 20px; font-weight: 650; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--theme-primary); }
+  .dot.paused { background: var(--text-muted); }
+  .check, .info { color: var(--text-muted); }
+  .check b { font: 700 14px var(--mono-font); letter-spacing: .07em; color: var(--text-main); }
+  bdi { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .info span { flex-shrink: 0; }
+  .warning { color: var(--theme-danger); }
+  .compact { grid-template-columns: minmax(0,1fr) auto; align-items: center; }
+  .actions { padding-block: 1px; }
   button {
-    font-size: 12px;
-    height: 32px;
-    padding: 0 12px;
-    background: var(--elevated);
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    cursor: pointer;
+    background: var(--surface-elevated);
+    border: 1px solid var(--theme-border);
+    color: var(--text-main);
+    padding: 0 9px;
+    height: 28px;
+    border-radius: 6px;
     font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
   }
-  button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-  button:disabled { opacity: .5; cursor: default; }
+  .stop { color: var(--theme-danger); background: #ff637014; margin-right: auto; }
+  .confirm { color: var(--theme-inverse); background: var(--theme-primary); }
+  button:focus-visible { outline: 2px solid var(--theme-info); outline-offset: 2px; }
+  button:disabled { opacity: .55; cursor: default; }
   button:enabled:hover { filter: brightness(1.15); }
-  .stop { color: var(--danger); background: var(--danger-tint); margin-right: auto; }
-  .confirm { color: var(--on-accent); background: var(--accent); }
+  @media (max-width: 300px) {
+    button { padding-inline: 5px; }
+    .actions { gap: 4px; }
+    main { padding-inline: 7px; }
+  }
   @media (prefers-reduced-motion: no-preference) {
-    button { transition: filter 150ms ease; }
+    button { transition: filter 140ms ease; }
   }
 </style>

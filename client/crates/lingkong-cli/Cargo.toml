@@ -14,3 +14,4 @@ tokio.workspace = true
 anyhow.workspace = true
 reqwest.workspace = true
 base64.workspace = true
+lingkong-mcp = { path = "../lingkong-mcp" }

@@ -4,11 +4,13 @@ members = [
     "crates/lingkong-core",
     "crates/lingkong-mcp",
     "crates/lingkong-cli",
+    "crates/lingkong-session",
+    "crates/lingkong-daemon",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.17.4"
 edition = "2024"
 authors = ["LingKong Team"]
 license = "MIT"

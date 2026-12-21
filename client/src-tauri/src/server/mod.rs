@@ -3,8 +3,12 @@ mod focus;
 mod installation;
 pub use installation::InstallGuard;
 pub mod mcp_schema;
+pub mod relay_setup;
 pub mod share;
 mod sharing_api;
+mod controller;
+mod v3;
+pub mod ssh;
 mod viewer;
 
 use axum::{
@@ -31,7 +35,6 @@ use lingkong_core::config::{
 use lingkong_core::dpi::list_monitors;
 use lingkong_core::state::{HudEvent, LingKongState};
 
-use crate::demo::run_live_demo_choreography;
 use crate::win_overlay::set_overlay_capture_visibility;
 
 use self::dispatcher::execute_tool;
@@ -44,6 +47,7 @@ pub struct ServerCtx {
     pub auth_token: Arc<String>,
     pub host: Arc<share::Host>,
     pub viewer: Arc<viewer::Viewer>,
+    pub ssh: ssh::Service,
     mutations: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -52,7 +56,7 @@ impl ServerCtx {
         self.state.is_active_fast() || self.state.is_synthetic_busy() || self.viewer.has_session()
     }
 
-    /// Advisory UI status only. Installation must acquire and retain begin_install().
+    /// Advisory UI status only. Installation must acquire and retain begin_exclusive_change().
     pub fn updates_busy(&self) -> bool {
         self.control_active()
             || self.host.session.try_lock().is_none_or(|s| s.is_some())
@@ -61,7 +65,7 @@ impl ServerCtx {
             || self.mutations.try_write().is_err()
     }
 
-    pub fn begin_install(&self) -> Result<InstallGuard, &'static str> {
+    pub fn begin_exclusive_change(&self) -> Result<InstallGuard, &'static str> {
         InstallGuard::acquire(&self.mutations, &self.host, || self.control_active())
     }
 }
@@ -69,6 +73,7 @@ impl ServerCtx {
 #[derive(Debug, Clone)]
 pub struct CallerContext {
     pub is_remote: bool,
+    pub via_relay:bool,
     pub caller_label: String,
 }
 
@@ -76,6 +81,7 @@ impl Default for CallerContext {
     fn default() -> Self {
         Self {
             is_remote: false,
+            via_relay:false,
             caller_label: "本机".into(),
         }
     }
@@ -116,6 +122,7 @@ async fn require_bearer_auth(
     if is_loopback && auth_header.as_deref() == Some(expected_local.as_str()) {
         req.extensions_mut().insert(CallerContext {
             is_remote: false,
+            via_relay:false,
             caller_label: "本机".into(),
         });
         return next.run(req).await;
@@ -146,6 +153,7 @@ async fn require_bearer_auth(
         let label = caller_hdr.unwrap_or_else(|| peer_addr.ip().to_string());
         req.extensions_mut().insert(CallerContext {
             is_remote: true,
+            via_relay,
             caller_label: label,
         });
         return next.run(req).await;
@@ -168,6 +176,7 @@ async fn api_ping(State(ctx): State<ServerCtx>) -> impl IntoResponse {
         "service": "lingkong",
         "version": env!("CARGO_PKG_VERSION"),
         "device_name": cfg.device_name,
+        "ssh_ai": true,
         "remote_access_enabled": cfg.remote_access_enabled,
         "remote_read_only": cfg.remote_read_only,
     }))
@@ -193,6 +202,7 @@ async fn api_health(
         "service": "lingkong",
         "version": env!("CARGO_PKG_VERSION"),
         "mcp_exe_path": mcp_exe_path,
+        "host_sharing": ctx.host.session.lock().is_some(),
         "snapshot": ctx.state.snapshot(),
     }))
 }
@@ -225,12 +235,15 @@ async fn api_monitors() -> impl IntoResponse {
 #[derive(Deserialize)]
 struct ConfigPatch {
     glow_intensity: Option<f32>,
+    hud_full: Option<bool>,
+    hud_keys: Option<bool>,
     human_yield_enabled: Option<bool>,
     privacy_shield_enabled: Option<bool>,
     flight_recorder_enabled: Option<bool>,
     exclude_hud_from_capture: Option<bool>,
     remote_access_enabled: Option<bool>,
     remote_read_only: Option<bool>,
+    trusted_controller: Option<String>,
     device_name: Option<String>,
     relay_enabled: Option<bool>,
     relay_url: Option<String>,
@@ -248,52 +261,88 @@ async fn api_update_config(
         )
             .into_response();
     }
-    {
-        if patch.remote_access_enabled == Some(false)
-            || patch.relay_enabled == Some(false)
-            || patch.relay_url.is_some()
-            || patch.remote_read_only.is_some()
-        {
-            share::end(&ctx, "共享设置已更新，请重新授权");
-        }
-        let mut cfg = ctx.state.config.write();
-        if let Some(v) = patch.glow_intensity {
-            cfg.glow_intensity = v.clamp(0.15, 1.0);
-        }
-        if let Some(v) = patch.human_yield_enabled {
-            cfg.human_yield_enabled = v;
-        }
-        if let Some(v) = patch.privacy_shield_enabled {
-            cfg.privacy_shield_enabled = v;
-        }
-        if let Some(v) = patch.flight_recorder_enabled {
-            cfg.flight_recorder_enabled = v;
-        }
-        if let Some(v) = patch.remote_access_enabled {
-            cfg.remote_access_enabled = v;
-        }
-        if let Some(v) = patch.remote_read_only {
-            cfg.remote_read_only = v;
-        }
-        if let Some(name) = patch.device_name {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                cfg.device_name = trimmed.to_string();
-            }
-        }
-        if let Some(v) = patch.relay_enabled {
-            cfg.relay_enabled = v;
-        }
-        if let Some(url) = patch.relay_url {
-            let trimmed = url.trim().trim_end_matches('/');
-            cfg.relay_url = trimmed.to_string();
-        }
-        if cfg.relay_url.is_empty() {
-            cfg.relay_enabled = false;
+    if let Some(code) = &patch.trusted_controller {
+        if !code.is_empty() && controller::parse(code).is_none_or(|(id,_)| id==ctx.state.config.read().device_id) {
+            return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":"请填写另一台主控机的完整信任码"}))).into_response();
         }
     }
-    ctx.state.persist_settings();
+    let changed_controller=patch.trusted_controller.is_some();
+    if patch.remote_access_enabled == Some(false)
+        || patch.relay_enabled == Some(false)
+        || patch.relay_url.is_some()
+        || patch.remote_read_only.is_some()
+    {
+        share::end(&ctx, "共享设置已更新，请重新授权");
+    }
+    if ctx
+        .state
+        .update_config(|cfg| {
+            if let Some(v) = patch.hud_full {
+                cfg.hud_full = v;
+            }
+            if let Some(v) = patch.hud_keys {
+                cfg.hud_keys = v;
+            }
+            if let Some(v) = patch.exclude_hud_from_capture {
+                cfg.exclude_hud_from_capture = v;
+            }
+            if let Some(v) = patch.glow_intensity {
+                cfg.glow_intensity = v.clamp(0.15, 1.0);
+            }
+            if let Some(v) = patch.human_yield_enabled {
+                cfg.human_yield_enabled = v;
+            }
+            if let Some(v) = patch.privacy_shield_enabled {
+                cfg.privacy_shield_enabled = v;
+            }
+            if let Some(v) = patch.flight_recorder_enabled {
+                cfg.flight_recorder_enabled = v;
+            }
+            if let Some(v) = patch.remote_access_enabled {
+                cfg.remote_access_enabled = v;
+            }
+            if let Some(v) = patch.remote_read_only {
+                cfg.remote_read_only = v;
+            }
+            if let Some(code) = patch.trusted_controller {
+                cfg.trusted_controller = code;
+            }
+            if let Some(name) = patch.device_name {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    cfg.device_name = trimmed.to_string();
+                }
+            }
+            if patch.relay_enabled.is_some() || patch.relay_url.is_some() {
+                cfg.relay_setup_pending = false;
+            }
+            if let Some(v) = patch.relay_enabled {
+                cfg.relay_enabled = v;
+            }
+            if let Some(url) = patch.relay_url {
+                let trimmed = url.trim().trim_end_matches('/');
+                cfg.relay_url = trimmed.to_string();
+            }
+            if cfg.relay_url.is_empty() {
+                cfg.relay_enabled = false;
+            }
+        })
+        .is_err()
+    {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok":false, "error":"未保存更改，请检查原有配置、磁盘空间和写入权限。"
+            })),
+        )
+            .into_response();
+    }
 
+    if changed_controller {
+        ctx.host.approval.clear();
+        share::end(&ctx,"免确认主控已变更");
+        ctx.host.suspended.store(false, std::sync::atomic::Ordering::Release);
+    }
     if let Some(excl) = patch.exclude_hud_from_capture {
         if let Some(overlay_win) = ctx.app.get_webview_window("overlay") {
             let _ = set_overlay_capture_visibility(&overlay_win, excl);
@@ -331,6 +380,8 @@ fn build_remote_info_json(ctx: &ServerCtx) -> Value {
         "device_name": cfg.device_name,
         "device_id": cfg.device_id,
         "temp_pin": ctx.state.temp_pin(),
+        "controller_code": controller::public_code(&cfg.device_id),
+        "trusted_controller_id": controller::parse(&cfg.trusted_controller).map(|(id,_)|id),
         "lan_ip": lan_ip,
         "port": DAEMON_PORT,
         "endpoint": endpoint,
@@ -338,6 +389,7 @@ fn build_remote_info_json(ctx: &ServerCtx) -> Value {
         "pair_string": pair_string,
         "relay_enabled": cfg.relay_enabled,
         "relay_url": cfg.relay_url,
+        "relay_setup_pending": cfg.needs_relay_setup(),
         "relay_connected": ctx.state.is_relay_connected(),
         "relay_endpoint": relay_endpoint,
         "relay_pair_string": relay_pair_string,
@@ -370,7 +422,12 @@ async fn api_remote_reset_token(
             .into_response();
     }
     share::end(&ctx, "远程密钥已重置");
-    ctx.state.config.write().remote_token = generate_remote_token();
+    {
+        let mut cfg = ctx.state.config.write();
+        cfg.remote_token = generate_remote_token();
+        cfg.trusted_controller.clear();
+    }
+    ctx.host.approval.clear();
     ctx.state.persist_settings();
     Json(build_remote_info_json(&ctx)).into_response()
 }
@@ -466,7 +523,7 @@ async fn api_manage_devices(
                 if relay_url.trim().is_empty() {
                     return Json(json!({
                         "ok": false,
-                        "error": "请先在「高级/中继设置」中填写中继地址"
+                        "error": "请先在「系统设置 → 中继与连接」中填写中继地址"
                     }))
                     .into_response();
                 }
@@ -610,31 +667,6 @@ async fn api_manage_devices(
     }
 }
 
-async fn api_run_demo(
-    State(ctx): State<ServerCtx>,
-    Extension(caller): Extension<CallerContext>,
-) -> impl IntoResponse {
-    if caller.is_remote || ctx.host.session.lock().is_some() {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"ok":false,"error":"共享中不能演练"})),
-        )
-            .into_response();
-    }
-    let Ok(guard) = ctx.host.operation.clone().try_lock_owned() else {
-        return StatusCode::CONFLICT.into_response();
-    };
-    if ctx.host.session.lock().is_some() {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let st = ctx.state.clone();
-    tokio::spawn(async move {
-        let _guard = guard;
-        let _ = run_live_demo_choreography(st).await;
-    });
-    Json(json!({ "ok": true, "message": "演练序列已启动" })).into_response()
-}
-
 async fn api_shutdown(
     State(ctx): State<ServerCtx>,
     Extension(caller): Extension<CallerContext>,
@@ -775,6 +807,7 @@ pub fn spawn_http_daemon(
         auth_token,
         host: Arc::default(),
         viewer: Arc::new(viewer::Viewer::new()),
+        ssh: ssh::Service::new(lingkong_core::config::app_data_dir()),
         mutations: Arc::default(),
     };
     ctx.app.manage(ctx.clone());
@@ -799,9 +832,12 @@ pub fn spawn_http_daemon(
     tauri::async_runtime::spawn(async move {
         let protected = Router::new()
             .route("/api/health", get(api_health))
+            .route("/api/ssh/ai", post(ssh::ai))
             .route("/api/ai-focus", get(focus::recent).post(focus::report))
             .route("/api/view", post(viewer::proxy))
             .route("/api/view-key", post(viewer::key))
+            .route("/api/view-route", post(viewer::route))
+            .route("/api/view-mcp", post(viewer::ai))
             .route("/api/share", post(sharing_api::receive))
             .route("/api/monitors", get(api_monitors))
             .route("/api/tools", get(api_tools_schema))
@@ -814,7 +850,6 @@ pub fn spawn_http_daemon(
                 "/api/devices",
                 get(api_list_devices).post(api_manage_devices),
             )
-            .route("/api/demo", post(api_run_demo))
             .route("/api/shutdown", post(api_shutdown))
             .route("/api/frame", get(api_read_frame))
             .route("/mcp", post(mcp_http_handler))
@@ -829,12 +864,14 @@ pub fn spawn_http_daemon(
 
         let router = Router::new()
             .route("/api/ping", get(api_ping))
+            .route("/api/v3/probe",get(v3::probe))
+            .route("/api/v3/ws/{lane}",get(v3::direct))
             .merge(protected)
             .layer(cors)
             .with_state(ctx);
 
         // Bind 0.0.0.0 so toggling remote_access_enabled takes effect instantaneously without restart.
-        // Non-loopback requests are strictly blocked with 403 Forbidden unless remote_access_enabled == true!
+        // A negotiated v3 link is scoped to one approved session, independent of LAN pairing.
         let addr = SocketAddr::from(([0, 0, 0, 0], port));
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {

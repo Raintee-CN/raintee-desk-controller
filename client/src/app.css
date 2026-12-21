@@ -3,6 +3,27 @@
 :root {
   font-family: "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
+  --page-bg: #12161f;
+  --surface-card: #1b2230;
+  --surface-elevated: #242e40;
+  --surface-subtle: #101622;
+  --surface-hover: #2d384c;
+  --terminal-bg: #0e141e;
+  --terminal-text: #d2e1f4;
+  --theme-line: rgb(184 203 232 / 14%);
+  --theme-border: rgb(184 203 232 / 24%);
+  --theme-primary: #ff9854;
+  --theme-inverse: #1e130d;
+  --theme-good: #77e6bf;
+  --theme-warning: #ffd28e;
+  --surface-video: #0b1019;
+  --surface-soft: var(--surface-subtle);
+  --theme-danger: #ffabb3;
+  --theme-info: #7bdffc;
+  --text-main: #eef2f6;
+  --text-muted: #b6c3d5;
+  --text-soft: #9baac1;
+  --mono-font: Consolas, "Cascadia Mono", monospace;
 }
 
 .tabular-nums {

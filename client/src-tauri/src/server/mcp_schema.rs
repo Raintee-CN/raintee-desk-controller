@@ -4,7 +4,7 @@ pub fn mcp_tools_schema() -> Value {
     json!([
         {
             "name": "cua_session_control",
-            "description": "开启、切换状态、暂停、恢复或结束 LingKong（灵控）AI 电脑接管会话。开启后屏幕四周将泛起呼吸橙色光芒（观察思考模式为青蓝微光），并在屏幕胶囊显示当前动作说明。",
+            "description": "开启、切换状态、暂停、恢复或结束 LingKong（灵控）AI 电脑接管会话。接管期间显示屏幕边框、操作状态和紧急停止提示。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -15,7 +15,7 @@ pub fn mcp_tools_schema() -> Value {
                     },
                     "status_text": {
                         "type": "string",
-                        "description": "显示在屏幕 HUD 状态胶囊上的中文动作描述"
+                        "description": "显示在接管状态条上的中文动作描述"
                     }
                 },
                 "required": ["action"]
@@ -23,7 +23,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "cua_screenshot",
-            "description": "对指定显示器（或局部区域 1:1 高清放大）进行超高速截图，自动隐去 HUD 光效遮挡，默认绘制高对比度 AI 专属准星光标与坐标牌，支持叠加坐标网格 (grid) 或 UIAutomation 智能控件编号 (som)，敏感隐私窗口自动打码。",
+            "description": "对指定显示器（或局部区域 1:1 高清放大）进行超高速截图，默认隐藏接管状态提示，默认绘制高对比度 AI 专属准星光标与坐标牌，支持叠加坐标网格 (grid) 或 UIAutomation 智能控件编号 (som)，敏感隐私窗口自动打码。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -75,7 +75,7 @@ pub fn mcp_tools_schema() -> Value {
                     },
                     "monitor": { "type": "integer", "default": 0 },
                     "smooth": { "type": "boolean", "default": true, "description": "是否启用拟人三次贝塞尔平滑移动轨迹" },
-                    "caption": { "type": "string", "description": "可选：显示在 HUD 上的动作意图说明" }
+                    "caption": { "type": "string", "description": "可选的操作意图说明，显示在接管状态条上" }
                 },
                 "required": ["action"]
             }
@@ -94,7 +94,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "cua_keyboard_action",
-            "description": "向当前焦点窗口输入中英文/Emoji 文本或发送组合快捷键（如 ['ctrl', 's']），并在屏幕 HUD 弹出按键回显气泡。",
+            "description": "向当前焦点窗口输入中英文/Emoji 文本或发送组合快捷键（如 ['ctrl', 's']）。可在完整显示模式中开启输入数量提示。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -136,7 +136,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "cua_flight_log",
-            "description": "查询黑匣子飞行记录仪：列出历史接管会话或读取指定会话的操作审计事件流。",
+            "description": "列出本机操作记录，或读取指定会话的审计事件。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -1906,17 +1906,19 @@ dependencies = [
 
 [[package]]
 name = "lingkong"
-version = "0.8.0"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "chrono",
- "flate2",
  "futures-util",
  "lingkong-core",
+ "lingkong-protocol",
+ "lingkong-session",
  "parking_lot",
  "reqwest 0.12.28",
+ "ring",
  "semver",
  "serde",
  "serde_json",
@@ -1934,10 +1936,11 @@ dependencies = [
 
 [[package]]
 name = "lingkong-cli"
-version = "0.8.0"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "lingkong-mcp",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1946,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-core"
-version = "0.8.0"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1963,16 +1966,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingkong-daemon"
+version = "0.17.4"
+dependencies = [
+ "anyhow",
+ "axum",
+ "libc",
+ "lingkong-mcp",
+ "lingkong-session",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "lingkong-mcp"
-version = "0.8.0"
+version = "0.17.4"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
- "tracing",
- "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "lingkong-protocol"
+version = "1.0.0"
+dependencies = [
+ "flate2",
+ "serde_json",
+]
+
+[[package]]
+name = "lingkong-session"
+version = "0.17.4"
+dependencies = [
+ "base64 0.22.1",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

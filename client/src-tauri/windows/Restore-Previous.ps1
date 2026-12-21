@@ -1,6 +1,6 @@
 #Requires -Version 5.1
-# Run the installed copy after closing Desktop, MCP, and CLI. This restores
-# the four application files only. It never starts the restored executables.
+# Run this installed script after closing Desktop, MCP, CLI and SSH.
+# It restores only application files and never starts a restored executable.
 [CmdletBinding()]
 param()
 
@@ -23,6 +23,17 @@ function Assert-LingKongFile([string]$Path) {
         throw 'Missing or unsafe file.'
     }
     return $file.Length
+}
+
+# Use the framework API even when Windows PowerShell is launched with a
+# restricted module path and cannot load the Get-FileHash cmdlet.
+function Get-LingKongDigest([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $f = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+        try { return [Convert]::ToBase64String($sha.ComputeHash($f)) }
+        finally { $f.Dispose() }
+    } finally { $sha.Dispose() }
 }
 
 $lock = $null
@@ -49,36 +60,43 @@ try {
     $marker = [IO.Path]::Combine($backup, '.complete')
     $length = Assert-LingKongFile $marker
     if ($length -gt 128) { throw 'Invalid backup marker.' }
-    # hooks.nsh writes the old version with CRLF, or zero bytes for a
-    # previously portable copy. Portable rollback must remove the marker.
-    if ($length -ne 0) {
-        $version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($marker))
-        if ($version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\r?\n)?\z') {
-            throw 'Invalid backup version.'
-        }
+    # Match hooks.nsh. Old portable backups have an empty marker and new
+    # portable backups use a tag. Neither should become a managed install.
+    $version = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($marker))
+    $managed = $length -ne 0 -and $version -cne 'portable-ssh'
+    if ($managed -and $version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\r?\n)?\z') {
+        throw 'Invalid backup version.'
+    }
+    $withSSH = $length -ne 0 -and $version.TrimEnd() -cne '0.8.0'
+    $helper = [IO.Path]::Combine($backup, 'lingkong-ssh.exe')
+    if (-not $withSSH -and ([IO.File]::Exists($helper) -or [IO.Directory]::Exists($helper))) {
+        throw 'Unexpected SSH helper in legacy backup.'
     }
 
     # Staging and undo paths stay on the same volume. Only fixed names are
     # accepted from previous. No paths are ever taken from file contents.
     $prefix = '.lk-restore-' + [guid]::NewGuid().ToString('N') + '-'
-    $names = @('lingkong.exe', 'lingkong-mcp.exe', 'lingkong-cli.exe', 'WebView2Loader.dll', '.lingkong-installed')
+    $names = @('lingkong.exe', 'lingkong-mcp.exe', 'lingkong-cli.exe', 'WebView2Loader.dll', 'lingkong-ssh.exe', '.lingkong-installed')
     foreach ($name in $names) {
         $isMarker = $name -eq '.lingkong-installed'
         $source = if ($isMarker) { $marker } else { [IO.Path]::Combine($backup, $name) }
-        if (-not $isMarker -and (Assert-LingKongFile $source) -le 0) { throw 'Empty backup.' }
+        # Non-published files still participate in probe and undo. They
+        # disappear on success and come back if the transaction fails.
+        $publish = if ($isMarker) { $managed } elseif ($name -eq 'lingkong-ssh.exe') { $withSSH } else { $true }
+        if ($publish -and (Assert-LingKongFile $source) -le 0) { throw 'Empty backup.' }
         $items += [pscustomobject]@{
             Source = $source
             Target = [IO.Path]::Combine($root, $name)
             Stage = [IO.Path]::Combine($root, $prefix + $name + '.new')
             Undo = [IO.Path]::Combine($root, $prefix + $name + '.old')
-            Publish = (-not $isMarker -or $length -ne 0)
+            Publish = $publish
             Staged = $false
             Saved = $false
             Replaced = $false
         }
     }
 
-    $failure = 'Close LingKong Desktop, MCP and CLI, then retry. Check installation permissions.'
+    $failure = 'Close LingKong Desktop, MCP, CLI and SSH, then retry. Check installation permissions.'
     foreach ($item in $items) {
         if ([IO.Directory]::Exists($item.Target)) { throw 'Unexpected directory.' }
         if ([IO.File]::Exists($item.Target)) {
@@ -98,8 +116,7 @@ try {
             try { $source.CopyTo($out) } finally { $source.Dispose() }
             $out.Flush($true)
         } finally { $out.Dispose() }
-        if ((Get-FileHash -LiteralPath $item.Stage -Algorithm SHA256).Hash -ne
-            (Get-FileHash -LiteralPath $item.Source -Algorithm SHA256).Hash) {
+        if ((Get-LingKongDigest $item.Stage) -cne (Get-LingKongDigest $item.Source)) {
             throw 'Copy verification failed.'
         }
     }
@@ -150,5 +167,5 @@ if (-not $committed) {
     Write-Output $failure
     exit 1
 }
-Write-Output 'Restored LingKong Desktop, MCP and CLI. You can now start the desktop application.'
+Write-Output 'Restored all LingKong programs from the previous installation. You can now start the desktop application.'
 exit 0

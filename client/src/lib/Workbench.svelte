@@ -1,27 +1,44 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { api } from "./api";
+  import { SshDesk } from "./ssh.svelte";
+  import SshWorkbench from "./components/SshWorkbench.svelte";
   import { DesktopView } from "./remote.svelte";
   import type { ShareAction } from "./sharing";
   import RemotePanel from "./components/RemotePanel.svelte";
   import UpdatePanel from "./components/UpdatePanel.svelte";
   import ViewportPanel from "./components/ViewportPanel.svelte";
-  import GuardTab from "./components/GuardTab.svelte";
+  import Settings from "./components/Settings.svelte";
+  import Brand from "./components/Brand.svelte";
+  import DeskIcon from "./components/DeskIcon.svelte";
+  import "./desk.css";
   import DevicesTab from "./components/DevicesTab.svelte";
-  import PrivacyTab from "./components/PrivacyTab.svelte";
   import FlightsTab from "./components/FlightsTab.svelte";
-  import type {
-    FlightEventEntry,
-    FlightSessionSummary,
-    HudEvent,
-    PrivacyRule,
-    SessionSnapshot,
-    SomElement,
-    WindowEntry,
-  } from "./types";
+  import type { HudEvent, SessionSnapshot } from "./types";
+  const pages = [
+    ["screen", "桌面远控"], ["ssh", "SSH 运维"], ["history", "操作记录"], ["settings", "系统设置"]
+  ] as const;
+  type Page = typeof pages[number][0];
+  let page = $state<Page>("screen");
+  let updates: UpdatePanel;
+  let devices = $state<DevicesTab>();
+  let focusRelay = $state(false);
+  let feedback = $state("");
+  let available = $state(false);
+  let hostSharing = $state(false);
+  let busy = $state(false);
+  function navigate(next: Page, relay = false) {
+    if (next !== "screen" && remote.locked) return;
+    feedback = "";
+    focusRelay = relay;
+    page = next;
+  }
 
   const remote = new DesktopView();
+  const ssh = new SshDesk(request => invoke("ssh_control", { request }));
+  const showSsh = $derived(page === "ssh");
   let handback: HTMLDialogElement;
   let confirmTarget = $state.raw<{ view: typeof remote.view; phase: string; frame: number } | null>(null);
 
@@ -62,6 +79,7 @@
     active_monitor: 0,
     action_count: 0,
     glow_intensity: 0.88,
+    hud_full: false, hud_keys: false, exclude_hud_from_capture: true,
     human_yield_enabled: true,
     privacy_shield_enabled: true,
     flight_recorder_enabled: true,
@@ -75,23 +93,12 @@
     updated_at: "",
   });
 
-  let activeTab = $state<"guard" | "devices" | "privacy" | "flights">("devices");
   let overlayMode = $state<"none" | "grid" | "som">("none");
   let drawCursor = $state(true);
-  let excludeHudCapture = $state(true);
-
-  let previewSrc = $state<string | null>(null);
-  let previewMeta = $state<string>("点击「抓取显示器截图」预览大模型实际看到的画面与 AI 特殊准星光标");
-  let somElements = $state<SomElement[]>([]);
-  let isCapturing = $state(false);
-  let isRunningDemo = $state(false);
-
-  let privacyRules = $state<PrivacyRule[]>([]);
-  let desktopWindows = $state<WindowEntry[]>([]);
-  let flightSessions = $state<FlightSessionSummary[]>([]);
-  let selectedSessionId = $state<string>("");
-  let flightEvents = $state<FlightEventEntry[]>([]);
-  let mcpExePath = $state<string>("lingkong-mcp.exe");
+  let mcpExePath = $state("lingkong-mcp.exe");
+  const watching = $derived(!!remote.device && !["offline", "ended"].includes(remote.view.phase));
+  const sessionActive = $derived(ssh.active || showSsh || snapshot.active || hostSharing || watching);
+  const modes = { idle: "本机待命", controlling: "本机操作中", thinking: "本机观察中", yielded: "本机已暂停", blocked: "紧急停止" };
 
   const mcpConfigJson = $derived(
     JSON.stringify(
@@ -111,134 +118,58 @@
   async function refreshHealth() {
     try {
       const d = await api.health();
+      available = !!d.snapshot;
+      hostSharing = d.host_sharing === true;
       if (d.snapshot) snapshot = d.snapshot;
       if (d.mcp_exe_path) mcpExePath = d.mcp_exe_path;
     } catch {
-      // ignore transient startup
+      available = false;
     }
   }
 
-  async function refreshPrivacyAndWindows() {
-    const [pRes, wRes] = await Promise.all([
-      api.callTool("cua_privacy_shield", { action: "list" }),
-      api.callTool("cua_window_manage", { action: "list" }),
-    ]);
-    if (pRes.data?.rules) privacyRules = pRes.data.rules;
-    if (wRes.data?.windows) desktopWindows = wRes.data.windows;
-  }
-
-  async function refreshFlights() {
-    const res = await api.callTool("cua_flight_log", { action: "list_sessions", limit: 25 });
-    if (res.data?.sessions) {
-      flightSessions = res.data.sessions;
-      if (!selectedSessionId && flightSessions.length > 0) {
-        await loadSessionEvents(flightSessions[0].session_id);
-      }
-    }
-  }
-
-  async function loadSessionEvents(sid: string) {
-    selectedSessionId = sid;
-    const res = await api.callTool("cua_flight_log", {
-      action: "get_events",
-      session_id: sid,
-      limit: 40,
-    });
-    if (res.data?.events) flightEvents = res.data.events;
-  }
-
-  async function previewArchivedFrame(framePath: string) {
-    const d = await api.readFrame(framePath);
-    if (d.ok && d.base64_data) {
-      previewSrc = `data:${d.mime_type};base64,${d.base64_data}`;
-      previewMeta = `归档关键帧回放：${framePath}`;
-    }
-  }
-
-  async function triggerScreenshot() {
-    isCapturing = true;
+  async function control(action: "pause" | "resume" | "stop") {
+    if (busy) return;
+    busy = true;
+    feedback = "";
     try {
-      const res = await api.callTool("cua_screenshot", {
-        monitor: 0,
-        format: "webp",
-        max_width: 1440,
-        draw_cursor: drawCursor,
-        overlay: overlayMode,
-      });
-      if (res.image_base64) {
-        previewSrc = `data:${res.image_mime || "image/webp"};base64,${res.image_base64}`;
-        somElements = res.data?.som_elements || [];
-        previewMeta = res.text;
-      } else {
-        previewMeta = `截图返回异常: ${res.text}`;
-      }
-    } finally {
-      isCapturing = false;
-    }
-  }
-
-  async function triggerSessionAction(action: string, status_text?: string) {
-    await api.callTool("cua_session_control", { action, status_text });
-    await refreshHealth();
-  }
-
-  async function startLiveDemo() {
-    isRunningDemo = true;
-    try {
-      await api.runDemo();
-      setTimeout(() => {
-        isRunningDemo = false;
-        refreshFlights();
-      }, 6500);
+      const result = await api.callTool("cua_session_control", { action });
+      if (!result.ok) feedback = result.text || "无法更改控制状态。";
+      await refreshHealth();
     } catch {
-      isRunningDemo = false;
+      feedback = "本机服务无响应，请检查连接。";
+    } finally {
+      busy = false;
     }
   }
 
   async function patchConfig(patch: Record<string, unknown>) {
-    const d = await api.patchConfig(patch);
-    if (d.snapshot) snapshot = d.snapshot;
-  }
-
-  async function addPrivacyRule(pattern: string) {
-    await api.callTool("cua_privacy_shield", { action: "add", pattern });
-    await refreshPrivacyAndWindows();
-  }
-
-  async function removePrivacyRule(pattern: string) {
-    await api.callTool("cua_privacy_shield", { action: "remove", pattern });
-    await refreshPrivacyAndWindows();
-  }
-
-  async function testClickSom(tagId: number) {
-    await api.callTool("cua_click_element", { tag_id: tagId, button: "left" });
-  }
-
-  const modeBadge = $derived.by(() => {
-    switch (snapshot.mode) {
-      case "controlling":
-        return { label: "橙光接管中", cls: "bg-[#FF6A1A]/18 text-[#FF8C42] border-[#FF6A1A]/40" };
-      case "thinking":
-        return { label: "观察推理中", cls: "bg-[#22D3EE]/16 text-[#67E8F9] border-[#22D3EE]/40" };
-      case "yielded":
-        return { label: "人工礼让暂停", cls: "bg-[#F59E0B]/18 text-[#FCD34D] border-[#F59E0B]/40" };
-      case "blocked":
-        return { label: "安全熔断拦截", cls: "bg-[#EF4444]/18 text-[#FCA5A5] border-[#EF4444]/40" };
-      default:
-        return { label: "空闲待命", cls: "bg-slate-800 text-slate-300 border-slate-700" };
+    feedback = "";
+    try {
+      const d = await api.patchConfig(patch);
+      if (!d.ok || !d.snapshot) {
+        feedback = d.error || "设置更新失败。";
+        return false;
+      }
+      snapshot = d.snapshot;
+      return true;
+    } catch {
+      feedback = "无法保存设置，请检查本机服务。";
+      return false;
     }
-  });
+  }
 
   onMount(() => {
     refreshHealth();
-    refreshPrivacyAndWindows();
-    refreshFlights();
     const unmount = remote.mount();
 
     let unlisten: (() => void) | null = null;
     listen<HudEvent>("hud-event", (ev) => {
       const p = ev.payload;
-      if (p.event === "session_changed") snapshot = p.snapshot;
+      if (p.event === "session_changed") {
+        const changed = p.snapshot.active !== snapshot.active;
+        snapshot = p.snapshot;
+        if (changed) void refreshHealth();
+      }
       else if (p.event === "cursor_moved") {
         snapshot.cursor_x = p.x;
         snapshot.cursor_y = p.y;
@@ -262,147 +193,128 @@
 
 <svelte:window onkeydown={releaseOutsidePanel} />
 
-<div class="h-screen w-screen bg-[#12161F] text-[#EEF2F6] flex flex-col select-text overflow-hidden">
-  <header class="h-14 px-5 border-b border-white/8 bg-[#161B26] flex items-center justify-between shrink-0">
-    <div class="min-w-0 flex items-center gap-3.5">
-      <div class="w-3.5 h-3.5 rounded-full bg-[#FF6A1A] shadow-[0_0_12px_#FF6A1A]"></div>
-      <h1 class="shrink-0 text-base font-semibold tracking-tight text-white">LingKong 灵控中枢</h1>
-      <UpdatePanel locked={remote.locked}
-        sessionActive={snapshot.active || isRunningDemo || (!!remote.device && !["offline", "ended"].includes(remote.view.phase))} />
-      {#if remote.device}
-        <span class="text-xs text-[#67E8F9] truncate max-w-48">{remote.pinNote || "远程桌面"}</span>
-      {:else}
-      <span class="px-2.5 py-0.5 text-xs font-medium rounded-full border {modeBadge.cls}">
-        {modeBadge.label}
-      </span>
-      <span class="text-xs text-[#8C97A8] truncate max-w-[230px]">{snapshot.status_text}</span>
-      {/if}
-    </div>
-
-    <div class="shrink-0 flex items-center gap-3 text-xs">
-      {#if remote.sources.length > 1}
-        <select class="max-w-40 py-1 px-2 rounded border border-white/12 bg-[#10141D]" aria-label="选择跟随的 AI 会话"
-          disabled={remote.locked} value={remote.source} onchange={(e) => remote.select(e.currentTarget.value)}>
-          {#each remote.sources as item}
-            <option value={item.source}>{item.source} · {item.device === "local" ? "本机" : item.device}</option>
-          {/each}
-        </select>
-      {/if}
-      {#if remote.code}
-        <span class="text-slate-300">核对码 <strong class="font-mono text-[#FF9852] tracking-widest">{remote.code}</strong></span>
-      {:else if !remote.device}
-        <button class="rounded px-2.5 py-1 bg-white/5 border border-white/10 text-slate-200"
-          role="switch" aria-checked={remote.view.follow} onclick={() => remote.follow(!remote.view.follow)}>
-          跟随 AI · {remote.view.follow ? "开" : "关"}
-        </button>
+<div class="shell">
+  <header class="desk bar">
+    <h1><Brand /></h1>
+    <nav class="segments" aria-label="工作区">
+      {#each pages as [key, label]}
+        <button aria-pressed={page === key} disabled={remote.locked && key !== "screen"}
+          title={remote.locked && key !== "screen" ? "请先释放桌面控制权" : label}
+          onclick={() => navigate(key)}><DeskIcon name={key} />{label}</button>
+      {/each}
+    </nav>
+    <div class="line end">
+      {#if page !== "screen" && watching}
+        <button class="btn compact" onclick={() => navigate("screen")}>返回观屏</button>
       {/if}
       {#if snapshot.active}
-        <button
-          onclick={() => triggerSessionAction("stop", "已手动释放桌面控制权")}
-          class="px-3 py-1.5 rounded-md bg-[#EF4444] hover:bg-[#DC2626] text-white font-medium transition cursor-pointer"
-        >
-          停止本机接管
-        </button>
+        {#if !hostSharing && snapshot.mode !== "blocked"}
+          <button class="btn compact" disabled={busy}
+            onclick={() => control(snapshot.mode === "yielded" ? "resume" : "pause")}>
+            {snapshot.mode === "yielded" ? "恢复本机" : "暂停本机"}
+          </button>
+        {/if}
+        <button class="btn danger compact" disabled={busy} onclick={() => control("stop")}>{hostSharing ? "停止本机共享" : "停止本机接管"}</button>
+      {:else if !showSsh && !watching}
+        <span class="pill" class:good={available}>{available ? modes[snapshot.mode] : "等待本机服务"}</span>
       {/if}
+      <UpdatePanel bind:this={updates} locked={remote.locked} {sessionActive} />
     </div>
   </header>
 
-  <div class="flex-1 flex min-h-0">
-    {#if remote.device}
-      <RemotePanel view={remote.view} onAction={action}
-        onInput={(input, frame) => remote.input(input, frame)}
-        onMonitor={(index) => remote.monitor(index)}
-        onFollow={(value) => remote.follow(value)} />
-    {:else}
-    <ViewportPanel
-      bind:overlayMode
-      bind:drawCursor
-      {previewSrc}
-      {previewMeta}
-      {somElements}
-      {isCapturing}
-      {isRunningDemo}
-      onCapture={triggerScreenshot}
-      onStartDemo={startLiveDemo}
-      onSessionAction={triggerSessionAction}
-      onClickSom={testClickSom}
-    />
-    {/if}
-
-    <aside class="w-[38%] flex flex-col min-h-0 bg-[#151A24]">
-      <nav class="flex border-b border-white/8 px-4 pt-3 gap-1 shrink-0">
-        <button
-          onclick={() => (activeTab = "guard")}
-          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'guard' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
-        >
-          安全护栏
-        </button>
-        <button
-          onclick={() => (activeTab = "devices")}
-          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'devices' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
-        >
-          设备互联
-        </button>
-        <button
-          onclick={() => { activeTab = "privacy"; refreshPrivacyAndWindows(); }}
-          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'privacy' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
-        >
-          隐私打码
-        </button>
-        <button
-          onclick={() => { activeTab = "flights"; refreshFlights(); }}
-          class="px-3 py-2 text-xs font-medium rounded-t-md border-b-2 transition cursor-pointer {activeTab === 'flights' ? 'border-[#FF6A1A] text-white bg-[#1B2230]' : 'border-transparent text-[#8C97A8] hover:text-white'}"
-        >
-          飞行记录
-        </button>
-      </nav>
-
-      <div class="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
-        {#if activeTab === "guard"}
-          <GuardTab
-            {snapshot}
-            bind:excludeHudCapture
-            {mcpConfigJson}
-            onPatchConfig={patchConfig}
-          />
-        {:else if activeTab === "devices"}
-          <DevicesTab onPatchConfig={patchConfig} current={remote.device} locked={remote.locked}
-            onPreview={(id, follow) => remote.open(id, follow)}
-            onRemove={(id) => { if (remote.device === id) remote.local(); }} />
-        {:else if activeTab === "privacy"}
-          <PrivacyTab
-            enabled={snapshot.privacy_shield_enabled}
-            rules={privacyRules}
-            windows={desktopWindows}
-            onToggleEnabled={(en) => patchConfig({ privacy_shield_enabled: en })}
-            onAddRule={addPrivacyRule}
-            onRemoveRule={removePrivacyRule}
-            onRefresh={refreshPrivacyAndWindows}
-          />
+  <SshWorkbench {ssh} visible={showSsh} onShow={() => navigate("ssh")} onLeave={() => navigate("screen")}
+    listenClosed={reset => listen("ssh-closed", reset)} />
+  {#if feedback}
+    <div class="desk line feedback" role="alert">{feedback}
+      <button class="btn compact flat" onclick={() => feedback = ""}>关闭</button>
+    </div>
+  {/if}
+  {#if page === "screen"}
+    <main class="desk desktop">
+      <div class="view">
+        {#if remote.sources.length > 1 || remote.code || remote.pinNote}
+          <div class="line tools">
+            {#if remote.sources.length > 1}
+              <select aria-label="选择跟随的 AI 会话" disabled={remote.locked} class="field"
+                value={remote.source} onchange={(e) => remote.select(e.currentTarget.value)}>
+                {#each remote.sources as item}
+                  <option value={item.source}>{item.source} · {item.device === "local" ? "本机" : item.device}</option>
+                {/each}
+              </select>
+            {/if}
+            <span class="note clip">{remote.pinNote}</span>
+            {#if remote.code}<span class="code">核对码 <strong class="mono">{remote.code}</strong></span>{/if}
+          </div>
+        {/if}
+        {#if remote.device}
+          <RemotePanel view={remote.view} onAction={action}
+            onInput={(input, frame) => remote.input(input, frame)}
+            onMonitor={(index) => remote.monitor(index)}
+            onFollow={(value) => remote.follow(value)} />
         {:else}
-          <FlightsTab
-            sessions={flightSessions}
-            {selectedSessionId}
-            events={flightEvents}
-            onSelectSession={loadSessionEvents}
-            onPreviewFrame={previewArchivedFrame}
-            onRefresh={refreshFlights}
-          />
+          <ViewportPanel {snapshot} {available} {overlayMode} {drawCursor}
+            follow={remote.view.follow} onFollow={() => remote.follow(!remote.view.follow)}
+            onConnect={() => devices?.focusCode()} />
         {/if}
       </div>
-    </aside>
+      <aside aria-label="设备连接与配对">
+        <DevicesTab bind:this={devices} {sessionActive} onPatchConfig={patchConfig} current={remote.device} locked={remote.locked}
+          onSettings={() => navigate("settings", true)}
+          onPreview={(id, follow) => remote.open(id, follow)}
+          onRemove={(id) => { if (remote.device === id) remote.local(); }} />
+      </aside>
+    </main>
+  {:else if page === "history"}
+    <main class="desk body"><FlightsTab /></main>
+  {:else if page === "settings"}
+    <main class="desk body">
+      <Settings {snapshot} {available} {sessionActive} {focusRelay} {mcpConfigJson} bind:overlayMode bind:drawCursor
+        onPatchConfig={patchConfig} onUpdate={() => updates.show()} />
+    </main>
+  {/if}
+  <div class="desk">
+    <dialog bind:this={handback} onclose={() => confirmTarget = null} aria-labelledby="handoff-title" class="modal">
+      <div class="stack">
+        <h2 id="handoff-title" class="title">将控制权交还 AI？</h2>
+        <p class="note">AI 将能再次操作「{remote.view.device}」。继续前需要重新截图，之前的点击和输入不会重放。</p>
+        <div class="line end">
+          <button class="btn" onclick={() => handback.close()}>取消</button>
+          <button class="btn primary" onclick={confirmResume}>确认交还</button>
+        </div>
+      </div>
+    </dialog>
   </div>
 </div>
 
-<dialog bind:this={handback} onclose={() => confirmTarget = null} aria-labelledby="handoff-title"
-  class="m-auto max-w-[390px] rounded-xl border border-white/12 bg-[#1B2230] p-6 text-slate-100 shadow-2xl backdrop:bg-black/60">
-  <h2 id="handoff-title" class="text-base font-semibold">将控制权交还 AI？</h2>
-  <p class="mt-3 text-sm text-slate-300 leading-relaxed">
-    AI 将能再次操作「{remote.view.device}」。继续前需要重新截图，之前的点击和输入不会重放。
-  </p>
-  <div class="flex gap-3 justify-end mt-5 text-sm">
-    <button class="px-3 py-2 rounded bg-white/10" onclick={() => handback.close()}>取消</button>
-    <button class="px-3 py-2 rounded bg-[#FF8C42] text-slate-950 font-semibold"
-      onclick={confirmResume}>确认交还</button>
-  </div>
-</dialog>
+<style>
+  .shell { display: flex; flex-direction: column; height: 100dvh; background: var(--page-bg); color: var(--text-main); overflow: hidden; }
+  .bar { display: flex; align-items: center; padding: 12px 18px; flex-wrap: wrap; gap: 14px; background: var(--surface-card); border-bottom: 1px solid var(--theme-line); }
+  h1 { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 650; }
+  .end { margin-left: auto; }
+  .feedback { padding: 6px 18px; color: var(--theme-danger); justify-content: center; }
+  main, .view { display: flex; flex: 1; min-height: 0; min-width: 0; }
+  .body { overflow: auto; }
+  .view { flex-direction: column; }
+  aside { width: clamp(332px, 30vw, 388px); flex: none; min-height: 0; padding: 16px; overflow-y: auto; background: var(--surface-subtle); }
+  .tools { margin: 12px 16px 0; }
+  .tools select { width: auto; max-width: 55%; }
+  .code { flex: none; margin-left: auto; }
+  .code strong { color: var(--theme-primary); letter-spacing: .12em; }
+  .modal { width: min(390px, 95vw); }
+  @media (max-width: 1120px) {
+    .bar { padding: 10px 12px; gap: 10px; }
+    .bar nav button { padding-inline: 9px; }
+    aside { padding: 12px; }
+  }
+  @media (max-width: 880px) {
+    nav { order: 1; width: 100%; overflow-x: auto; }
+    nav button { flex: 1; }
+  }
+  @media (max-width: 720px) {
+    .desktop { display: block; overflow: auto; }
+    .view { min-height: 420px; height: 62dvh; }
+    aside { width: 100%; overflow: visible; }
+    .bar nav button { padding-inline: 6px; font-size: 12px; }
+    nav :global(svg) { display: none; }
+  }
+</style>

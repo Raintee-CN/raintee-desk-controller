@@ -145,6 +145,9 @@
     } else if (start.button !== "left") {
       flushClick();
       onInput({ kind: "click", button: start.button, ...start.point }, start.frame);
+    } else if (view.transport === "lan" || view.transport === "relay") {
+      // Let Windows classify successive clicks with the user's double-click settings.
+      onInput({ kind: "click", button: "left", ...start.point }, start.frame);
     } else if (single && valid(single.start) &&
         Math.hypot(single.start.cx - start.cx, single.start.cy - start.cy) < 5) {
       cancelGesture();
@@ -156,7 +159,7 @@
   }
 
   function pointerMove(event: PointerEvent) {
-    if (down || single || event.buttons || document.activeElement !== surface || performance.now() - lastMove < 150) return;
+    if (down || single || event.buttons || document.activeElement !== surface || performance.now() - lastMove < (view.transport === "v2" ? 150 : 25)) return;
     const point = pointFor(event);
     if (!point) return;
     lastMove = performance.now();
@@ -309,6 +312,16 @@
       </div>
     </div>
 
+    {#if fresh && view.phase === "watching" && view.offerLan && view.transport === "relay"}
+      <section class="route-offer" aria-label="切换连接线路">
+        <div role="status"><strong>可通过局域网直连</strong>
+          <span>已验证当前设备 · {view.lanMs} ms · 仅本次共享</span></div>
+        <div class="actions">
+          <button type="button" class="weak" disabled={view.busy} onclick={() => act("relay")}>继续中继</button>
+          <button type="button" class="primary" disabled={view.busy} onclick={() => act("lan")}>切换直连</button>
+        </div>
+      </section>
+    {/if}
     <div class="stage" class:active={enabled}>
       <button type="button" class="surface" aria-label="远程桌面画面" aria-describedby="control-hint"
           disabled={!enabled} bind:this={surface} onpointerdown={pointerDown} onpointerup={pointerUp}
@@ -318,7 +331,7 @@
         {#if hasImage}
           {#key target}
             <img src={view.image} draggable="false" alt={view.device + " 的实时画面"}
-                onload={(e) => rememberImage(e.currentTarget)} onerror={() => { decodeFailed = true; }} />
+                onload={(e) => { if (e.currentTarget instanceof HTMLImageElement) rememberImage(e.currentTarget); }} onerror={() => { decodeFailed = true; }} />
           {/key}
         {/if}
       </button>
@@ -343,7 +356,7 @@
               </svg>
             </span>
             <h3>{disconnected || stale || view.phase === "pending" ? status : "正在获取画面"}</h3>
-            <p>{view.message || (disconnected || stale ? "远程输入已关闭，重新连接后需确认观屏权限。"
+            <p>{view.message || (disconnected || stale ? "远程输入已关闭，请重新连接。"
               : view.phase === "pending" ? "对方允许共享后，画面将在这里显示。"
               : "等待来自当前设备的首帧画面。")}</p>
             {#if disconnected || stale}
@@ -358,6 +371,12 @@
     {#if fresh}
       <div class="stats">
         <span class="activity" title={view.activity}>{view.activity || (manual ? "人工控制" : "实时画面")}</span>
+        {#if view.transport}
+          <span class="route" title={view.routeNote || "当前共享线路"}>{view.transport === "lan" ? "局域网直连 · v3" : view.transport === "relay" ? "中继 · v3" : "兼容 · v2"}</span>
+          {#if view.transport === "lan" && view.cloudPair && view.phase === "watching"}
+            <button class="weak route-switch" type="button" disabled={view.busy} onclick={() => act("relay")}>切回中继</button>
+          {/if}
+        {/if}
         <span class="dimensions">{display?.shape}</span>
         <span>{Math.round(view.fps)} FPS</span>
         <span>{Math.round(view.latency)} ms</span>
@@ -386,7 +405,7 @@
               {view.phase === "paused" ? "恢复 AI" : "暂停 AI"}
             </button>
             <button type="button" class="primary" disabled={view.busy || !fresh}
-                onclick={() => act("take")}>申请接管</button>
+                onclick={() => act("take")}>{view.trusted ? "直接接管" : "申请接管"}</button>
           {/if}
           <button type="button" class="danger" onclick={() => act("stop")}>
             {view.phase === "pending" || view.phase === "connecting" ? "取消连接" : "停止共享"}
@@ -454,7 +473,7 @@
     --danger-hover: #ff63702b;
     --tint: #ff844612;
     --success: #63e1b6;
-    width: 62%;
+    flex: 1 1 0;
     container-type: inline-size;
     display: flex;
     flex-direction: column;
@@ -516,6 +535,20 @@
   .stats { justify-content: flex-end; gap: 14px; color: var(--muted); font: 11px var(--mono-font, Consolas, monospace); font-variant-numeric: tabular-nums; }
   .stats span:not(.activity), .stats time { white-space: nowrap; }
   .activity { flex: 1; font-family: "Segoe UI Variable", "Microsoft YaHei UI", system-ui, sans-serif; font-size: 12px; color: var(--ink); }
+  .route-offer {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    border-block: 1px solid var(--border); background: var(--field); gap: 8px; padding: 10px 13px;
+  }
+  .route-offer strong { font-size: 13px; color: var(--ink); }
+  .route-offer span { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .route-offer button { min-height: 32px; }
+  .route { color: var(--success); font-family: inherit; }
+  .stats .route-switch { font-size: 12px; min-height: 26px; padding: 2px 7px; }
+  .route-offer button:focus-visible, .stats button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @container (max-width: 640px) {
+    .stats { flex-wrap: wrap; }
+    .stats .dimensions, .stats time { display: none; }
+  }
   .stage { container-type: size; position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--video); }
   .surface { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; user-select: none; }
   .surface:focus { outline: 2px solid var(--highlight); outline-offset: -2px; }

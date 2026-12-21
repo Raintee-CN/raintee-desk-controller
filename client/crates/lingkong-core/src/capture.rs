@@ -277,7 +277,7 @@ pub fn capture_preview_sync(
     state: &LingKongState,
     monitor: usize,
     max_width: u32,
-) -> Result<ScreenshotResult> {
+) -> Result<(ScreenshotResult, Vec<u8>)> {
     let monitors = enumerate_monitors()?;
     let mon = selected_monitor(&monitors, monitor)?;
     let frame = shared_pixels(state, mon, capture_bounds(mon, None))?;
@@ -290,7 +290,7 @@ fn render_preview(
     (cursor_x, cursor_y): (i32, i32),
     masks: &[RedactedRegion],
     max_width: u32,
-) -> Result<ScreenshotResult> {
+) -> Result<(ScreenshotResult, Vec<u8>)> {
     mask_shared(&mut img, mon.x, mon.y, masks);
     let mut img = scale_to_width(img, max_width.clamp(240, 1920), FilterType::Nearest);
     let (image_width, image_height) = img.dimensions();
@@ -303,24 +303,27 @@ fn render_preview(
     }
     let mut encoded = Vec::with_capacity(96 * 1024);
     encode_jpeg(&img, 70, &mut encoded)?;
-    Ok(ScreenshotResult {
-        mime_type: "image/jpeg".into(),
-        base64_data: base64::engine::general_purpose::STANDARD.encode(&encoded),
-        encoded_bytes: encoded.len(),
-        monitor_index: mon.index,
-        physical_width: mon.width,
-        physical_height: mon.height,
-        image_width,
-        image_height,
-        origin_x: mon.x,
-        origin_y: mon.y,
-        cursor_x,
-        cursor_y,
-        // Titles, matching rules, and local recording paths must not be sent to viewers.
-        redacted_windows: Vec::new(),
-        som_elements: Vec::new(),
-        saved_frame_path: None,
-    })
+    Ok((
+        ScreenshotResult {
+            mime_type: "image/jpeg".into(),
+            base64_data: String::new(),
+            encoded_bytes: encoded.len(),
+            monitor_index: mon.index,
+            physical_width: mon.width,
+            physical_height: mon.height,
+            image_width,
+            image_height,
+            origin_x: mon.x,
+            origin_y: mon.y,
+            cursor_x,
+            cursor_y,
+            // Titles, matching rules, and local recording paths must not be sent to viewers.
+            redacted_windows: Vec::new(),
+            som_elements: Vec::new(),
+            saved_frame_path: None,
+        },
+        encoded,
+    ))
 }
 
 pub fn capture_annotated_sync(
@@ -650,7 +653,8 @@ mod tests {
             height: mon.height as i32,
         };
         let pixels = RgbaImage::from_pixel(mon.width, mon.height, Rgba([255; 4]));
-        let frame = render_preview(&mon, pixels, (0, 64), &[mask], 320).unwrap();
+        let (mut frame, pixels) = render_preview(&mon, pixels, (0, 64), &[mask], 320).unwrap();
+        frame.base64_data = base64::engine::general_purpose::STANDARD.encode(pixels);
         assert_eq!(frame.monitor_index, 1);
         assert_eq!((frame.origin_x, frame.origin_y), (-640, 48));
         assert_eq!((frame.physical_width, frame.physical_height), (640, 320));
@@ -668,10 +672,16 @@ mod tests {
     fn preview_uses_its_own_display_transform_and_does_not_draw_a_phantom_cursor() {
         let mon = display();
         let pixels = RgbaImage::from_pixel(mon.width, mon.height, Rgba([0, 0, 0, 255]));
-        let local = render_preview(&mon, pixels.clone(), (-320, 208), &[], 320).unwrap();
-        let outside = render_preview(&mon, pixels, (0, 208), &[], 320).unwrap();
-        let img = decode(&local);
+        let (_, local) = render_preview(&mon, pixels.clone(), (-320, 208), &[], 320).unwrap();
+        let (_, outside) = render_preview(&mon, pixels, (0, 208), &[], 320).unwrap();
+        let img = image::load_from_memory(&local).unwrap().to_rgb8();
         assert!(img.get_pixel(161, 85)[0] > 128);
-        assert!(decode(&outside).pixels().all(|px| px[0] < 10));
+        assert!(
+            image::load_from_memory(&outside)
+                .unwrap()
+                .to_rgb8()
+                .pixels()
+                .all(|px| px[0] < 10)
+        );
     }
 }

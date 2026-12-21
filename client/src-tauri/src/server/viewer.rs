@@ -18,12 +18,18 @@ fn visible(ctx: &ServerCtx) -> bool {
 
 #[derive(Clone)]
 struct Link {
+    stream: std::sync::Arc<super::v3::Transport>,
+    // A nil generation has no attached webview. Only the native broker
+    // can own such a link, and only after an MCP-specific signature.
+    background: bool,
     ui: Uuid,
     session: Uuid,
     device: RemoteDevice,
     revision: u64,
     grant: Option<Uuid>,
     last_frame: Option<Instant>,
+    frame_limit: u32,
+    missed: u8,
     // Include pending consent, where there is a live link but no image yet.
     last_contact: Instant,
     paused: bool,
@@ -33,12 +39,16 @@ struct Link {
 impl Link {
     fn new(ui: Uuid, device: RemoteDevice) -> Self {
         Self {
+            stream: Default::default(),
             ui,
+            background: false,
             session: Uuid::new_v4(),
             device,
             revision: 0,
             grant: None,
             last_frame: None,
+            frame_limit: 1600,
+            missed: 0,
             last_contact: Instant::now(),
             paused: false,
             changing: false,
@@ -46,6 +56,22 @@ impl Link {
         }
     }
 
+    fn alive(&self) -> bool {
+        self.last_contact.elapsed()
+            <= if self.background {
+                super::share::MCP_LEASE
+            } else {
+                super::share::LEASE
+            }
+    }
+    fn detach(&mut self) {
+        self.ui = Uuid::nil();
+        self.last_frame = None;
+        self.grant = None;
+        self.missed = 0;
+        self.stream = Default::default();
+        self.stream.enable(true);
+    }
     fn matches(&self, device: &RemoteDevice) -> bool {
         self.device.id == device.id
             && self.device.url == device.url
@@ -81,6 +107,31 @@ impl Link {
             None
         };
     }
+    fn frame_result(&mut self, reply: &mut Value, elapsed: Duration) -> Result<(), &'static str> {
+        // Drop stale pixels and grants together. Never replay an input while
+        // changing transport. The remote capture clock still enforces its lease.
+        if reply["recovering"] == true || elapsed >= super::share::FRAME_AGE {
+            self.last_frame = None;
+            self.grant = None;
+            self.frame_limit = 640;
+            self.missed = self.missed.saturating_add(1);
+            if self.missed >= 2 {
+                return Err("连续画面超时，已停止共享");
+            }
+            *reply = json!({"ok":true,"recovering":true});
+        } else if reply["image"].is_string() {
+            self.missed = 0;
+            // Adapt even for a fixed-size viewer. Two frames may be in flight.
+            if elapsed >= Duration::from_millis(400) {
+                self.frame_limit = 640;
+            } else if elapsed >= Duration::from_millis(200) {
+                self.frame_limit = self.frame_limit.min(1280).saturating_sub(240).max(640);
+            } else if elapsed < Duration::from_millis(110) {
+                self.frame_limit = (self.frame_limit + 80).min(1600);
+            }
+        }
+        Ok(())
+    }
     fn key(&self) -> Result<Option<Uuid>, &'static str> {
         if self.paused || self.changing {
             return Err("人工接管或 AI 已暂停，请等待交还后重新截图");
@@ -97,6 +148,7 @@ impl Link {
 pub struct Viewer {
     pub client: reqwest::Client,
     current: Mutex<Option<Link>>,
+    opening: tokio::sync::Mutex<()>,
 }
 pub fn valid_url(value: &str) -> bool {
     reqwest::Url::parse(value).is_ok_and(|u| {
@@ -125,17 +177,177 @@ impl Viewer {
         Self {
             client,
             current: Mutex::new(None),
+            opening: Default::default(),
         }
     }
     pub(super) fn has_session(&self) -> bool {
         // A crashed webview may never send "stop". After the host's lease
         // expires it cannot receive inputs from this link anymore.
-        self.current.try_lock().is_none_or(|slot| {
-            slot.as_ref()
-                .is_some_and(|link| link.last_contact.elapsed() <= super::share::LEASE)
-        })
+        self.current
+            .try_lock()
+            .is_none_or(|slot| slot.as_ref().is_some_and(Link::alive))
     }
-    async fn send(
+    async fn proof(&self, link: &Link, label: &str, r: &mut Request) -> Result<(), &'static str> {
+        let action = std::mem::replace(&mut r.action, "challenge".into());
+        r.proof = None;
+        let challenge = self.legacy(link, label, r).await?;
+        r.action = action;
+        if link.background {
+            if challenge["mcp"] != true {
+                return Err("后台调用需要两端升级至 v0.17.2");
+            }
+            if challenge["readOnly"] == true {
+                return Err("被控端仅允许观屏");
+            }
+            if challenge["suspended"] == true {
+                return Err("被控端已暂停自动连接，请等待用户恢复");
+            }
+        }
+        if let (Some(host), Some(nonce)) = (
+            challenge["host"].as_str(),
+            challenge["nonce"]
+                .as_str()
+                .and_then(|s| Uuid::parse_str(s).ok()),
+        ) {
+            if link
+                .device
+                .url
+                .rsplit_once("/relay/")
+                .is_none_or(|(_, target)| target.trim_end_matches('/') == host)
+            {
+                r.proof = super::controller::sign(label, host, r.id, nonce, link.background);
+            }
+        }
+        if link.background && r.proof.is_none() {
+            return Err("被控端未信任此主控，无法后台连接");
+        }
+        Ok(())
+    }
+
+    // Never synthesize a frame or reuse a viewer grant while detached.
+    // The remote issues a short-lived ticket on demand, without screen capture.
+    async fn mcp(
+        &self,
+        ctx: &ServerCtx,
+        id: &str,
+        finish: bool,
+    ) -> Result<Option<Value>, &'static str> {
+        let _guard = self.opening.lock().await;
+        let device = paired(id).ok_or("设备未配对或地址无效")?;
+        let label = ctx.state.config.read().device_id.clone();
+        let existing = self.current.lock().as_ref().filter(|l| l.alive()).cloned();
+        // A completed task must not create a new session to stop it. Only
+        // release an unattended MCP link, never another target or a human.
+        if finish && existing.as_ref().is_none_or(|l| !l.matches(&device)) {
+            return Ok(Some(json!({"ok":true,"finished":true})));
+        }
+        if let Some(old) = &existing {
+            if old.changing {
+                return Err("人工接管或 AI 已暂停，请等待交还后重新截图");
+            }
+            if finish && (old.paused || !old.ui.is_nil() || !old.background) {
+                return Ok(None);
+            }
+            if finish || !old.matches(&device) {
+                if !old.ui.is_nil() || old.paused || !old.background {
+                    return Err("请先结束上一个观屏会话");
+                }
+                let close = Request {
+                    id: old.session,
+                    action: "stop".into(),
+                    ..Default::default()
+                };
+                if self.legacy(old, &label, &close).await?["ok"] != true {
+                    return Err("未能确认共享已结束");
+                }
+                self.current.lock().take_if(|v| v.session == old.session);
+                if finish {
+                    return Ok(Some(json!({"ok":true,"finished":true})));
+                }
+            } else if !old.background || (!old.ui.is_nil() && visible(ctx)) {
+                // Interactive observers retain the existing frame/hand-off checks.
+                return Ok(None);
+            }
+        }
+        let old = existing.filter(|l| l.matches(&device));
+        let opening = old.is_none();
+        let mut link = old.unwrap_or_else(|| Link::new(Uuid::nil(), device));
+        link.background = true;
+        let mut request = Request {
+            id: link.session,
+            action: if opening { "mcp-open" } else { "mcp-key" }.into(),
+            ..Default::default()
+        };
+        if opening {
+            self.proof(&link, &label, &mut request).await?;
+        }
+        let mut reply = self.legacy(&link, &label, &request).await?;
+        if reply["ok"] != true || reply["trusted"] != true {
+            if reply["ended"] == true {
+                self.current.lock().take_if(|v| v.session == link.session);
+                return Err("共享已结束，请检查被控端状态");
+            }
+            return Err("被控端未允许后台连接或已在共享");
+        }
+        if !paired(id).is_some_and(|d| link.matches(&d)) {
+            return Err("配对信息已更改");
+        }
+        let mut current = self.current.lock();
+        let active = if opening {
+            link.stream.enable(reply["v3"] == true);
+            current.insert(link)
+        } else {
+            current
+                .as_mut()
+                .filter(|v| v.session == link.session && v.ui == link.ui)
+                .ok_or("共享已切换")?
+        };
+        active.update(&mut reply);
+        if active.paused || active.changing {
+            return Err("人工接管或 AI 已暂停，请等待交还后重新截图");
+        }
+        let grant = active.grant.ok_or("被控端未允许后台连接或已在共享")?;
+        Ok(Some(json!({"ok":true,"session":grant,"v3":false})))
+    }
+    async fn send(&self, link: &Link, label: &str, r: &Request) -> Result<Value, &'static str> {
+        if r.action == "frame"
+            && link.last_frame.is_some()
+            && !link.changing
+            && !link.stream.active()
+            && link.stream.start_once()
+        {
+            let offer = Request {
+                id: link.session,
+                action: "v3".into(),
+                revision: r.revision,
+                monitor: 0,
+                frame: 0,
+                sequence: 0,
+                width: 0,
+                input: None,
+                proof: None,
+            };
+            let switched = tokio::time::timeout(Duration::from_millis(1350), async {
+                let info = self.legacy(link, label, &offer).await?;
+                link.stream
+                    .connect(&self.client, &link.device.url, &info)
+                    .await
+            })
+            .await;
+            if !matches!(switched, Ok(Ok(()))) {
+                link.stream.fallback("已使用兼容模式", false);
+            }
+        }
+        if let Some(reply) = link.stream.send(r).await {
+            return reply;
+        }
+        let reply = self.legacy(link, label, r).await?;
+        if r.action == "open" {
+            link.stream.enable(reply["v3"] == true);
+        }
+        Ok(reply)
+    }
+    async fn legacy(
         &self,
         link: &Link,
         label: &str,
@@ -172,6 +384,10 @@ impl Viewer {
 #[derive(Deserialize)]
 pub struct Device {
     device: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    finish: bool,
 }
 pub async fn key(
     State(ctx): State<ServerCtx>,
@@ -180,6 +396,13 @@ pub async fn key(
 ) -> Result<Json<Value>, StatusCode> {
     if caller.is_remote {
         return Err(StatusCode::FORBIDDEN);
+    }
+    if req.background {
+        match ctx.viewer.mcp(&ctx, &req.device, req.finish).await {
+            Ok(Some(reply)) => return Ok(Json(reply)),
+            Ok(None) => {}
+            Err(reason) => return Ok(Json(json!({"ok":false,"error":reason}))),
+        }
     }
     if !visible(&ctx) {
         return Ok(Json(json!({"ok":false,"error":"请打开主控窗口查看画面"})));
@@ -203,7 +426,9 @@ pub async fn key(
                         {
                             break "配对信息已更改";
                         }
-                        return Ok(Json(json!({"ok":true,"session":grant})));
+                        return Ok(Json(
+                            json!({"ok":true,"session":grant,"v3":link.stream.active()}),
+                        ));
                     }
                     Ok(None) => {}
                 }
@@ -241,19 +466,58 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
         serde_json::from_value(map.remove("device").unwrap_or_default()).map_err(|_| "设备无效")?;
     map.insert("id".into(), json!(Uuid::nil()));
     let mut r: Request = serde_json::from_value(value).map_err(|_| "共享参数无效")?;
-    let stop = r.action == "stop";
+    if !matches!(
+        r.action.as_str(),
+        "open"
+            | "attach"
+            | "detach"
+            | "frame"
+            | "input"
+            | "take"
+            | "pause"
+            | "release"
+            | "resume"
+            | "stop"
+            | "lan"
+            | "relay"
+    ) {
+        return Err("未知观屏请求");
+    }
+    if ui.is_nil() {
+        return Err("窗口标识无效");
+    }
+    let detach = r.action == "detach";
+    let stop = r.action == "stop" || detach;
+    let opening = matches!(r.action.as_str(), "open" | "attach");
+    let _guard = if opening || stop {
+        Some(viewer.opening.lock().await)
+    } else {
+        None
+    };
     if !stop && !visible(ctx) {
-        return Err("窗口已隐藏，停止共享");
+        if r.action == "attach" {
+            return Ok(json!({"ok":true,"attached":false}));
+        }
+        if r.action == "frame" {
+            // Native minimization can precede the WebView visibility event.
+            // A hidden preview is a normal detach, not a failed connection.
+            return Ok(json!({"ok":true,"hidden":true}));
+        }
+        return Err("窗口已隐藏，已停止预览");
     }
     let link = {
         let mut slot = viewer.current.lock();
-        if r.action == "open" {
+        if opening {
             let device = paired(&id).ok_or("设备未配对或地址无效")?;
-            if slot.as_ref().is_some_and(|old| {
-                old.last_frame
-                    .is_some_and(|t| t.elapsed() < super::share::LEASE)
-            }) {
+            if let Some(old) = slot.as_mut().filter(|old| old.alive()) {
+                if old.background && old.ui.is_nil() && old.matches(&device) {
+                    old.ui = ui;
+                    return Ok(json!({"ok":true,"attached":true}));
+                }
                 return Err("请先结束上一个观屏会话");
+            }
+            if r.action == "attach" {
+                return Ok(json!({"ok":true,"attached":false}));
             }
             slot.replace(Link::new(ui, device));
         }
@@ -265,6 +529,11 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
             *slot = None;
             return Err("配对信息已改变，请重新连接");
         }
+        if r.action == "frame" {
+            r.width = r.width.min(current.frame_limit);
+        } else if current.missed != 0 && matches!(r.action.as_str(), "input" | "take" | "resume") {
+            return Err("正在恢复画面，请等待新帧");
+        }
         if matches!(r.action.as_str(), "take" | "pause" | "release" | "resume") {
             if current.changing {
                 return Err("正在交接控制权");
@@ -272,16 +541,41 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
             current.grant = None;
             current.changing = true;
         }
+        if detach && current.background && !current.changing {
+            current.detach();
+            return Ok(json!({"ok":true,"phase":"ended"}));
+        }
+        if detach {
+            r.action = "stop".into();
+        } else if stop && current.background {
+            r.action = "user-stop".into();
+        }
         let link = current.clone();
         if stop {
             *slot = None;
         }
         link
     };
+    if matches!(r.action.as_str(), "lan" | "relay") {
+        if link.changing || link.paused {
+            return Err("请在观屏时切换线路");
+        }
+        let mut result = link.stream.choose(&r.action, false).await?;
+        result["ok"] = json!(true);
+        return Ok(result);
+    }
     r.id = link.session;
     let label = ctx.state.config.read().device_id.clone();
+    r.proof = None;
+    if r.action == "open" {
+        viewer.proof(&link, &label, &mut r).await?;
+    }
     let started = Instant::now();
-    let response = viewer.send(&link, &label, &r).await;
+    let response = if r.action == "user-stop" {
+        viewer.legacy(&link, &label, &r).await
+    } else {
+        viewer.send(&link, &label, &r).await
+    };
     if stop {
         return Ok(json!({"ok":true,"phase":"ended"}));
     }
@@ -299,12 +593,73 @@ async fn forward(ctx: &ServerCtx, mut value: Value) -> Result<Value, &'static st
             json!({"ok":false,"error":reply["error"].as_str().unwrap_or("操作失败").chars().take(96).collect::<String>()}),
         );
     }
-    if r.action == "frame" && started.elapsed() >= super::share::FRAME_AGE {
-        current.grant = None;
-        return Err("画面传输超时，已停止共享");
+    if r.action == "frame" {
+        current.frame_result(&mut reply, started.elapsed())?;
     }
     current.update(&mut reply);
+    current.stream.decorate(&mut reply);
     Ok(reply)
+}
+
+fn selected(ctx: &ServerCtx, id: &str) -> Option<Link> {
+    if !visible(ctx) {
+        return None;
+    }
+    let pair = paired(id)?;
+    ctx.viewer
+        .current
+        .lock()
+        .as_ref()
+        .filter(|c| c.matches(&pair))
+        .cloned()
+}
+
+pub async fn route(
+    State(ctx): State<ServerCtx>,
+    Extension(caller): Extension<CallerContext>,
+    Json(req): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if caller.is_remote {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let id = req["device"].as_str().unwrap_or_default();
+    let mode = req["route"].as_str().unwrap_or("status");
+    let Some(link) = selected(&ctx, id) else {
+        return Ok(Json(json!({"ok":false,"error":"请先开启观屏"})));
+    };
+    if mode != "status" && !matches!(link.key(), Ok(Some(_))) {
+        return Ok(Json(
+            json!({"ok":false,"error":"仅在 AI 已获准操作时可以切换线路"}),
+        ));
+    }
+    Ok(Json(match link.stream.choose(mode, true).await {
+        Ok(data) => json!({"ok":true,"route":data}),
+        Err(e) => json!({"ok":false,"error":e}),
+    }))
+}
+pub async fn ai(
+    State(ctx): State<ServerCtx>,
+    Extension(caller): Extension<CallerContext>,
+    Json(mut req): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
+    if caller.is_remote {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(link) = selected(&ctx, req["device"].as_str().unwrap_or_default()) else {
+        return Err(StatusCode::CONFLICT);
+    };
+    let rpc = req["rpc"].take();
+    if !matches!(link.key(),Ok(Some(key)) if rpc["lingkong_session"]==key.to_string())
+        || rpc["method"] != "tools/call"
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(match link.stream.ai_call(&rpc).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"isError":true,"content":[{"type":"text","text":error}]}})
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -347,6 +702,33 @@ mod tests {
     }
 
     #[test]
+    fn late_video_discards_grant_and_backs_off_without_replaying_input() {
+        let mut link = fixture();
+        let mut image =
+            json!({"revision":1,"phase":"watching","image":"test","ai_key":Uuid::new_v4()});
+        link.update(&mut image.clone());
+        assert!(link.key().unwrap().is_some());
+        link.frame_result(&mut image, Duration::from_millis(1840))
+            .unwrap();
+        assert_eq!(image, json!({"ok":true,"recovering":true}));
+        assert!(link.key().unwrap().is_none());
+        assert_eq!(link.frame_limit, 640);
+        let mut fresh =
+            json!({"revision":1,"phase":"watching","image":"new","ai_key":Uuid::new_v4()});
+        link.frame_result(&mut fresh, Duration::from_millis(90))
+            .unwrap();
+        link.update(&mut fresh);
+        assert_eq!(link.frame_limit, 720);
+        assert!(link.key().unwrap().is_some());
+        link.frame_result(&mut fresh, Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            link.frame_result(&mut fresh, Duration::from_secs(2))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn keys_are_ephemeral_and_never_forwarded() {
         let mut l = fixture();
         let grant = Uuid::new_v4();
@@ -369,6 +751,27 @@ mod tests {
         l.update(&mut json!({"revision":3,"phase":"watching","readOnly":true,"ai_key":grant}));
         assert!(l.key().is_err());
     }
+    #[test]
+    fn detached_preview_drops_grants_and_transport_but_not_session_or_pause() {
+        let mut l = fixture();
+        l.background = true;
+        let session = l.session;
+        l.update(
+            &mut json!({"revision":1,"phase":"watching","ai_key":Uuid::new_v4(),"image":"frame"}),
+        );
+        assert!(l.key().unwrap().is_some());
+        l.detach();
+        assert!(l.ui.is_nil() && l.key().unwrap().is_none() && l.last_frame.is_none());
+        assert_eq!(l.session, session);
+        l.last_contact -= super::super::share::LEASE + Duration::from_secs(1);
+        assert!(l.alive());
+        l.update(&mut json!({"revision":2,"phase":"manual"}));
+        l.detach();
+        assert!(l.key().is_err());
+        l.last_contact -= super::super::share::MCP_LEASE;
+        assert!(!l.alive());
+    }
+
     #[test]
     fn reject_unsafe_device_urls() {
         assert!(!valid_url("https://user@example.invalid"));

@@ -1,8 +1,7 @@
 use base64::Engine;
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use futures_util::{SinkExt, StreamExt};
+use lingkong_protocol::{decode_binary_frame, encode_binary_frame};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -10,8 +9,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 use lingkong_core::config::DAEMON_PORT;
 use lingkong_core::state::LingKongState;
-
-const COMPRESS_MIN_BYTES: usize = 1024;
 
 fn http_to_ws_url(http_base: &str, device_id: &str, device_name: &str) -> String {
     let trimmed = http_base.trim().trim_end_matches('/');
@@ -39,73 +36,6 @@ fn url_encode_simple(s: &str) -> String {
         }
     }
     out
-}
-
-/// Encode Binary Frame v2: [4-byte BE meta_len][UTF-8 JSON meta][raw or zlib-compressed body]
-/// Completely eliminates double-Base64 (+33%) and applies fast zlib level-3 compression on text/JSON.
-fn encode_binary_frame(mut meta: Value, raw_body: &[u8]) -> Vec<u8> {
-    let (body_payload, compressed) = if raw_body.len() >= COMPRESS_MIN_BYTES {
-        let mut enc = ZlibEncoder::new(Vec::with_capacity(raw_body.len() / 2), Compression::fast());
-        if enc.write_all(raw_body).is_ok() {
-            if let Ok(z) = enc.finish() {
-                if z.len() + 64 < raw_body.len() {
-                    (z, true)
-                } else {
-                    (raw_body.to_vec(), false)
-                }
-            } else {
-                (raw_body.to_vec(), false)
-            }
-        } else {
-            (raw_body.to_vec(), false)
-        }
-    } else {
-        (raw_body.to_vec(), false)
-    };
-
-    if let Some(obj) = meta.as_object_mut() {
-        obj.insert("compressed".into(), Value::Bool(compressed));
-    }
-
-    let meta_bytes = serde_json::to_vec(&meta).unwrap_or_else(|_| b"{}".to_vec());
-    let meta_len = meta_bytes.len() as u32;
-
-    let mut frame = Vec::with_capacity(4 + meta_bytes.len() + body_payload.len());
-    frame.extend_from_slice(&meta_len.to_be_bytes());
-    frame.extend_from_slice(&meta_bytes);
-    frame.extend_from_slice(&body_payload);
-    frame
-}
-
-/// Decode Binary Frame v2 into (meta_json, raw_body_bytes).
-fn decode_binary_frame(data: &[u8]) -> Option<(Value, Vec<u8>)> {
-    if data.len() < 4 {
-        return None;
-    }
-    let meta_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
-    if data.len() < 4 + meta_len {
-        return None;
-    }
-    let meta: Value = serde_json::from_slice(&data[4..4 + meta_len]).ok()?;
-    let payload = &data[4 + meta_len..];
-    let compressed = meta
-        .get("compressed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let body = if compressed && !payload.is_empty() {
-        let mut dec = ZlibDecoder::new(payload);
-        let mut out = Vec::with_capacity(payload.len() * 2);
-        if dec.read_to_end(&mut out).is_ok() {
-            out
-        } else {
-            return None;
-        }
-    } else {
-        payload.to_vec()
-    };
-
-    Some((meta, body))
 }
 
 /// Spawns the outbound WebSocket reverse-tunnel worker to LingKong Cloud Relay.

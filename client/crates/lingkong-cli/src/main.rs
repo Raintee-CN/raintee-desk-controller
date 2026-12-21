@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use lingkong_mcp::ssh::{self, DESKTOP_BASE as LOCAL_DAEMON_BASE, Mode};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,8 +8,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-const LOCAL_DAEMON_BASE: &str = "http://127.0.0.1:19828";
 
 fn update_lock() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
@@ -87,7 +86,7 @@ fn resolve_relay_url(override_url: Option<&str>) -> Result<String> {
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .or_else(read_relay_url)
         .filter(|s| !s.is_empty())
-        .context("请先在设备互联中设置中继地址，或使用 --relay <URL>")
+        .context("请先在「系统设置 → 中继与连接」中设置中继地址，或使用 --relay <URL>")
 }
 
 fn load_roster() -> Result<DeviceRoster> {
@@ -182,7 +181,7 @@ struct GlobalOpts {
 }
 
 const VIEW_REQUIRED: &str =
-    "请先在灵控 Desktop 打开该设备的观屏，等待被控端同意共享后再执行远程命令。";
+    "请先在灵控 Desktop 打开该设备的观屏，等画面就绪后再执行远程命令。";
 
 fn saved_target<'a>(
     roster: &'a DeviceRoster,
@@ -381,6 +380,20 @@ fn print_help() {
         r#"LingKong 灵控命令行工具 (v{})
 
 用法:
+  lingkong-cli [--json] web status                          检查本机 Web 服务
+  lingkong-cli [--json] ssh status                          查看 SSH 会话状态和当前 AI 授权标识
+  lingkong-cli [--json] ssh run <task> --grant <授权标识>   只读任务 uptime、memory、disk、load
+
+SSH 仅使用本机面板单独授权的会话，不接受桌面设备或中继参数。
+Linux 和 Termux 使用 lingkongd。Windows 同时运行两个服务时可用 LINGKONG_MODE=web 指定 Web。
+"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    if !cfg!(windows) || std::env::var_os("LINGKONG_MODE").is_some_and(|s| s == "web") {
+        return;
+    }
+    println!(
+        r#"Windows Desktop 操作
   lingkong-cli [全局选项] <子命令> [参数...]
 
 全局选项:
@@ -390,7 +403,7 @@ fn print_help() {
   --relay <URL>          指定中继地址，省略时读取本机设置
   --json                 以纯 JSON 格式输出结果（便于脚本与 Agent 解析）
 
-远程操作前，请在灵控 Desktop 中打开目标设备的观屏并等待被控端同意。
+远程桌面操作前，请在灵控 Desktop 中打开目标设备的观屏并等待被控端同意。
 
 常用子命令:
   status                                  查看本机识别码、6位临时验证码、中继状态与当前目标
@@ -408,7 +421,6 @@ fn print_help() {
   windows [list|focus|minimize|maximize] [关键词]
   session <start|thinking|pause|resume|stop|status> [--text "说明"]
   privacy <list|add|remove|on|off> [关键词]
-  demo                                    在本机触发一键光效演练
 
 示例:
   lingkong-cli status
@@ -416,9 +428,27 @@ fn print_help() {
   lingkong-cli connect <识别码> <验证码> --name 公司台式机
   lingkong-cli mouse click 500 500 --space normalized_1000
   lingkong-cli type "你好，来自灵控 CLI"
-"#,
-        env!("CARGO_PKG_VERSION")
+"#
     );
+}
+
+fn check_local_options(opts: &GlobalOpts) -> Result<()> {
+    anyhow::ensure!(
+        opts.device.is_none() && opts.code.is_none() && opts.pin.is_none() && opts.relay.is_none(),
+        "Web 和 SSH 命令仅可访问本机服务，不能指定桌面设备或中继参数。"
+    );
+    Ok(())
+}
+
+fn ssh_args(opts: &GlobalOpts, args: &[String]) -> Result<Value> {
+    check_local_options(opts)?;
+    match args {
+        [status] if status == "status" => Ok(json!({"action":"status"})),
+        [run, task, flag, grant] if run == "run" && flag == "--grant" => {
+            Ok(json!({"action":"run","task":task,"grant":grant}))
+        }
+        _ => bail!("用法为 ssh status 或 ssh run <uptime|memory|disk|load> --grant <授权标识>"),
+    }
 }
 
 fn take_opt_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String> {
@@ -472,6 +502,58 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let cmd = rest[0].as_str();
+    let sub = &rest[1..];
+
+    if cmd == "web" {
+        check_local_options(&opts)?;
+        anyhow::ensure!(
+            matches!(sub, [status] if status == "status"),
+            "用法为 web status"
+        );
+        match ssh::web_status().await {
+            Ok(info) if opts.json_out => println!("{info}"),
+            Ok(info) => println!(
+                "灵控 Web 服务在线  {}  v{}",
+                ssh::WEB_BASE,
+                info["version"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .escape_default()
+            ),
+            Err(err) => {
+                if opts.json_out {
+                    println!(
+                        "{}",
+                        json!({"mode":"web", "url":ssh::WEB_BASE, "status":"offline", "error":err.to_string()})
+                    );
+                }
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+    let mode = Mode::discover().await?;
+    if cmd == "ssh" {
+        let args = ssh_args(&opts, sub)?;
+        let response = mode.call(args, read_local_token).await?;
+        if opts.json_out {
+            println!("{response}");
+        } else {
+            // JSON escaping prevents terminal controls in remote output.
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        }
+        anyhow::ensure!(
+            response["code"].as_i64().unwrap_or(0) == 0,
+            "SSH 任务返回非零退出码。"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        mode == Mode::Desktop,
+        "Web 模式仅支持 web status、ssh status 和 ssh run。远程桌面命令需要 Windows Desktop。"
+    );
+
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .pool_max_idle_per_host(4)
@@ -479,9 +561,6 @@ async fn main() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .build()?;
-
-    let cmd = rest[0].as_str();
-    let sub = &rest[1..];
 
     match cmd {
         "status" => {
@@ -955,17 +1034,6 @@ async fn main() -> Result<()> {
                 println!("{}", res["text"].as_str().unwrap_or(""));
             }
         }
-        "demo" => {
-            let tok = ensure_local_daemon(&client).await?;
-            let resp: Value = client
-                .post(format!("{}/api/demo", LOCAL_DAEMON_BASE))
-                .bearer_auth(&tok)
-                .send()
-                .await?
-                .json()
-                .await?;
-            println!("{}", resp["message"].as_str().unwrap_or("演练已启动"));
-        }
         other => bail!(
             "未知子命令: {}（运行 `lingkong-cli --help` 查看帮助）",
             other
@@ -1001,6 +1069,31 @@ mod tests {
                 devices: vec![remote],
             },
         )
+    }
+
+    #[test]
+    fn ssh_cli_rejects_device_overrides_and_extra_arguments() {
+        let (mut opts, _) = sample();
+        let status = ["status".to_string()];
+        assert_eq!(
+            ssh_args(&opts, &status).unwrap(),
+            json!({"action":"status"})
+        );
+        let mut args = ["run", "memory", "--grant", "fixture"]
+            .map(str::to_string)
+            .to_vec();
+        assert_eq!(
+            ssh_args(&opts, &args).unwrap(),
+            json!({"action":"run","task":"memory","grant":"fixture"})
+        );
+        assert!(ssh_args(&opts, &args[..2]).is_err());
+        args.push("extra".into());
+        assert!(ssh_args(&opts, &args).is_err());
+        opts.device = Some("local".into());
+        assert!(ssh_args(&opts, &status).is_err());
+        opts.device = None;
+        opts.relay = Some("https://example.invalid".into());
+        assert!(ssh_args(&opts, &status).is_err());
     }
 
     #[test]

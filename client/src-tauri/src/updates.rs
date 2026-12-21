@@ -15,10 +15,11 @@ use tokio::sync::oneshot;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const RELEASES: &str = "https://github.com/Raintee-CN/raintee-desk-controller/releases";
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MANAGED_FILES: [&str; 4] = [
+const MANAGED_FILES: [&str; 5] = [
     "lingkong.exe",
     "lingkong-mcp.exe",
     "lingkong-cli.exe",
+    "lingkong-ssh.exe",
     "WebView2Loader.dll",
 ];
 
@@ -433,7 +434,7 @@ pub async fn update_install(
         return Err("请在前台的安装版主窗口确认更新。".into());
     }
     let ctx = app.try_state::<ServerCtx>().ok_or("服务尚未就绪。")?;
-    let guard = ctx.begin_install()?;
+    let guard = ctx.begin_exclusive_change()?;
     let (update, bytes) = {
         let mut state = service.0.lock();
         if !state.status.can_install(&version) {

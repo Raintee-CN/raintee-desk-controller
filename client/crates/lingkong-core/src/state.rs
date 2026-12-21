@@ -56,6 +56,12 @@ pub struct SessionSnapshot {
     pub active_monitor: usize,
     pub action_count: u64,
     pub glow_intensity: f32,
+    #[serde(default)]
+    pub hud_full: bool,
+    #[serde(default)]
+    pub hud_keys: bool,
+    #[serde(default = "default_hide_hud")]
+    pub exclude_hud_from_capture: bool,
     pub human_yield_enabled: bool,
     pub privacy_shield_enabled: bool,
     pub flight_recorder_enabled: bool,
@@ -135,6 +141,12 @@ pub struct PrivacyRule {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     pub glow_intensity: f32,
+    #[serde(default)]
+    pub hud_full: bool,
+    #[serde(default)]
+    pub hud_keys: bool,
+    #[serde(default = "default_hide_hud")]
+    pub exclude_hud_from_capture: bool,
     pub human_yield_enabled: bool,
     pub human_yield_threshold_px: f64,
     pub privacy_shield_enabled: bool,
@@ -145,6 +157,8 @@ pub struct EngineConfig {
     pub remote_access_enabled: bool,
     #[serde(default)]
     pub remote_read_only: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trusted_controller: String,
     #[serde(default = "generate_remote_token")]
     pub remote_token: String,
     #[serde(default = "default_device_name")]
@@ -155,6 +169,19 @@ pub struct EngineConfig {
     pub relay_enabled: bool,
     #[serde(default)]
     pub relay_url: String,
+    // Old config files omit this flag. Only a fresh Desktop should prompt.
+    #[serde(default)]
+    pub relay_setup_pending: bool,
+}
+
+impl EngineConfig {
+    pub fn needs_relay_setup(&self) -> bool {
+        self.relay_setup_pending && !self.relay_enabled && self.relay_url.trim().is_empty()
+    }
+}
+
+fn default_hide_hud() -> bool {
+    true
 }
 
 fn default_max_flights() -> usize {
@@ -165,6 +192,9 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             glow_intensity: 0.88,
+            hud_full: false,
+            hud_keys: false,
+            exclude_hud_from_capture: default_hide_hud(),
             human_yield_enabled: true,
             human_yield_threshold_px: 165.0,
             privacy_shield_enabled: true,
@@ -172,11 +202,13 @@ impl Default for EngineConfig {
             max_flight_sessions: 50,
             remote_access_enabled: false,
             remote_read_only: false,
+            trusted_controller: String::new(),
             remote_token: generate_remote_token(),
             device_name: default_device_name(),
             device_id: generate_device_id(),
             relay_enabled: false,
             relay_url: String::new(),
+            relay_setup_pending: true,
         }
     }
 }
@@ -220,6 +252,7 @@ pub struct LingKongState {
     active_atomic: AtomicBool,
     mode_atomic: AtomicU8,
     human_yield_atomic: AtomicBool,
+    remote_share_atomic: AtomicBool,
     active_monitor: AtomicUsize,
     relay_connected: AtomicBool,
     temp_pin: RwLock<String>,
@@ -232,7 +265,14 @@ impl LingKongState {
         let cfg = persisted
             .as_ref()
             .map(|p| p.config.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|| EngineConfig {
+                // An unreadable file must not trigger a first-run overwrite.
+                relay_setup_pending: matches!(
+                    crate::config::settings_path().try_exists(),
+                    Ok(false)
+                ),
+                ..EngineConfig::default()
+            });
         let rules = persisted
             .map(|p| p.privacy_rules)
             .unwrap_or_else(default_privacy_rules);
@@ -250,6 +290,9 @@ impl LingKongState {
             active_monitor: 0,
             action_count: 0,
             glow_intensity: cfg.glow_intensity,
+            hud_full: cfg.hud_full,
+            hud_keys: cfg.hud_keys,
+            exclude_hud_from_capture: cfg.exclude_hud_from_capture,
             human_yield_enabled: cfg.human_yield_enabled,
             privacy_shield_enabled: cfg.privacy_shield_enabled,
             flight_recorder_enabled: cfg.flight_recorder_enabled,
@@ -279,6 +322,7 @@ impl LingKongState {
             active_atomic: AtomicBool::new(false),
             mode_atomic: AtomicU8::new(TakeoverMode::Idle.to_u8()),
             human_yield_atomic: AtomicBool::new(yield_en),
+            remote_share_atomic: AtomicBool::new(false),
             active_monitor: AtomicUsize::new(0),
             relay_connected: AtomicBool::new(false),
             temp_pin: RwLock::new(initial_pin),
@@ -330,6 +374,15 @@ impl LingKongState {
         self.human_yield_atomic.load(Ordering::Relaxed)
     }
 
+    pub fn set_remote_share_active(&self, active: bool) {
+        self.remote_share_atomic.store(active, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_remote_share_fast(&self) -> bool {
+        self.remote_share_atomic.load(Ordering::Relaxed)
+    }
+
     pub fn active_monitor(&self) -> usize {
         self.active_monitor.load(Ordering::Relaxed)
     }
@@ -344,13 +397,31 @@ impl LingKongState {
         }
     }
 
+    /// Publish a settings edit only after the replacement file was saved.
+    pub fn update_config(&self, edit: impl FnOnce(&mut EngineConfig)) -> anyhow::Result<()> {
+        let mut current = self.config.write();
+        if crate::config::settings_path().try_exists()? && load_settings().is_none() {
+            anyhow::bail!("无法读取原有配置");
+        }
+        let mut next = current.clone();
+        edit(&mut next);
+        save_settings(&PersistedSettings {
+            config: next.clone(),
+            privacy_rules: self.privacy_rules.read().clone(),
+        })?;
+        self.human_yield_atomic
+            .store(next.human_yield_enabled, Ordering::Relaxed);
+        *current = next;
+        Ok(())
+    }
+
     pub fn persist_settings(&self) {
-        let cfg = self.config.read().clone();
+        let cfg = self.config.read();
         self.human_yield_atomic
             .store(cfg.human_yield_enabled, Ordering::Relaxed);
         let rules = self.privacy_rules.read().clone();
         let _ = save_settings(&PersistedSettings {
-            config: cfg,
+            config: cfg.clone(),
             privacy_rules: rules,
         });
     }
@@ -363,6 +434,9 @@ impl LingKongState {
         }
         let cfg = self.config.read();
         s.glow_intensity = cfg.glow_intensity;
+        s.hud_full = cfg.hud_full;
+        s.hud_keys = cfg.hud_keys;
+        s.exclude_hud_from_capture = cfg.exclude_hud_from_capture;
         s.human_yield_enabled = cfg.human_yield_enabled;
         s.privacy_shield_enabled = cfg.privacy_shield_enabled;
         s.flight_recorder_enabled = cfg.flight_recorder_enabled;
@@ -404,6 +478,9 @@ impl LingKongState {
         }
         let cfg = self.config.read();
         s.glow_intensity = cfg.glow_intensity;
+        s.hud_full = cfg.hud_full;
+        s.hud_keys = cfg.hud_keys;
+        s.exclude_hud_from_capture = cfg.exclude_hud_from_capture;
         s.human_yield_enabled = cfg.human_yield_enabled;
         s.privacy_shield_enabled = cfg.privacy_shield_enabled;
         s.flight_recorder_enabled = cfg.flight_recorder_enabled;
@@ -510,13 +587,51 @@ mod tests {
         let config = EngineConfig::default();
         assert!(!config.relay_enabled);
         assert!(config.relay_url.is_empty());
+        assert!(config.needs_relay_setup());
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(
+            serde_json::from_value::<EngineConfig>(saved)
+                .unwrap()
+                .needs_relay_setup()
+        );
 
         let mut legacy = serde_json::to_value(config).unwrap();
         let fields = legacy.as_object_mut().unwrap();
+        fields.remove("relay_setup_pending");
         fields.remove("relay_enabled");
         fields.remove("relay_url");
         let restored: EngineConfig = serde_json::from_value(legacy).unwrap();
         assert!(!restored.relay_enabled);
         assert!(restored.relay_url.is_empty());
+        assert!(!restored.needs_relay_setup());
+    }
+
+    #[test]
+    fn old_desktops_start_with_static_hud_and_keep_preferences() {
+        let mut old = serde_json::to_value(EngineConfig::default()).unwrap();
+        for field in ["hud_full", "hud_keys", "exclude_hud_from_capture"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        let mut cfg: EngineConfig = serde_json::from_value(old).unwrap();
+        assert!(!cfg.hud_full && !cfg.hud_keys && cfg.exclude_hud_from_capture);
+        cfg.hud_full = true;
+        cfg.hud_keys = true;
+        cfg.exclude_hud_from_capture = false;
+        let saved: EngineConfig =
+            serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+        assert!(saved.hud_full && saved.hud_keys && !saved.exclude_hud_from_capture);
+    }
+
+    #[test]
+    fn configured_or_skipped_never_prompts() {
+        let mut cfg = EngineConfig::default();
+        cfg.relay_url = "https://relay.example.com".into();
+        assert!(!cfg.needs_relay_setup());
+        cfg.relay_url.clear();
+        cfg.relay_enabled = true;
+        assert!(!cfg.needs_relay_setup());
+        cfg.relay_enabled = false;
+        cfg.relay_setup_pending = false;
+        assert!(!cfg.needs_relay_setup());
     }
 }

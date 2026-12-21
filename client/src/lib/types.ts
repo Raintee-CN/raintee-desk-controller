@@ -10,6 +10,9 @@ export interface SessionSnapshot {
   active_monitor: number;
   action_count: number;
   glow_intensity: number;
+  hud_full: boolean;
+  hud_keys: boolean;
+  exclude_hud_from_capture: boolean;
   human_yield_enabled: boolean;
   privacy_shield_enabled: boolean;
   flight_recorder_enabled: boolean;
@@ -24,6 +27,8 @@ export interface SessionSnapshot {
 }
 
 export interface RemoteHostInfo {
+  controller_code?: string | null;
+  trusted_controller_id?: string | null;
   remote_access_enabled: boolean;
   remote_read_only: boolean;
   device_name: string;
@@ -36,6 +41,7 @@ export interface RemoteHostInfo {
   pair_string: string;
   relay_enabled: boolean;
   relay_url: string;
+  relay_setup_pending: boolean;
   relay_connected: boolean;
   relay_endpoint: string;
   relay_pair_string: string;

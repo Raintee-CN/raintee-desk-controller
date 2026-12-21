@@ -1,0 +1,16 @@
+[Unit]
+Description=LingKong Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lingkong
+WorkingDirectory=/opt/lingkong-relay
+EnvironmentFile=-/etc/lingkong-relay.env
+ExecStart=/opt/lingkong-relay/lingkong-relay
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

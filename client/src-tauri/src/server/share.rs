@@ -1,5 +1,5 @@
-//! One attended desktop session per host. Pairing authenticates the peer; it
-//! never constitutes screen-sharing consent. Only the native notice can grant it.
+//! A single visible desktop session. A host-approved controller may use its
+//! device signature instead of the two interactive decisions.
 use super::ServerCtx;
 use lingkong_core::state::TakeoverMode;
 use parking_lot::Mutex;
@@ -12,8 +12,12 @@ use uuid::Uuid;
 
 pub const FRAME_AGE: Duration = Duration::from_millis(1800);
 pub(super) const LEASE: Duration = Duration::from_secs(6);
+pub(super) const MCP_LEASE: Duration = Duration::from_secs(60);
 const DECISION: Duration = Duration::from_secs(35);
 pub const NOTICE: &str = "share-notice";
+pub const NOTICE_WIDTH: f64 = 312.0;
+pub const NOTICE_HEIGHT: f64 = 102.0;
+const STRIP_HEIGHT: f64 = 48.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -55,9 +59,15 @@ impl Screen {
 
 pub struct Session {
     pub id: Uuid,
+    pub(super) pipe: Option<super::v3::Offer>,
     pub caller: String,
     pub phase: Phase,
     pub readonly: bool,
+    pub trusted: bool,
+    // A signed MCP session can outlive a preview. A short-lived ticket is
+    // explicitly refreshed by the controller, never by input or a timer.
+    pub(super) background: bool,
+    ticket: Option<Instant>,
     pub revision: u64,
     pub ai_key: Uuid,
     pub needs_screenshot: bool,
@@ -76,9 +86,13 @@ impl Session {
         let now = Instant::now();
         Self {
             id,
+            pipe: None,
             caller,
             readonly,
             phase: Phase::Pending,
+            trusted: false,
+            background: false,
+            ticket: None,
             revision: 1,
             ai_key: Uuid::new_v4(),
             local_pause: false,
@@ -92,8 +106,31 @@ impl Session {
             activity: "等待被控端同意",
         }
     }
+    pub(super) fn start_trusted(&mut self) {
+        self.trusted = true;
+        self.transition(
+            Phase::Watching,
+            if self.readonly {
+                "已验证主控 · 仅观屏"
+            } else {
+                "已验证主控 · AI 可操作"
+            },
+        );
+    }
+    pub(super) fn refresh_mcp(&mut self, caller: &str) -> Result<(), &'static str> {
+        if !self.background || !self.trusted || self.caller != caller || self.readonly {
+            return Err("未获准使用后台 MCP");
+        }
+        if self.phase == Phase::Watching && !self.local_pause {
+            self.updated = Instant::now();
+            self.ticket = Some(self.updated);
+        }
+        Ok(())
+    }
+
     pub fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.updated) > LEASE
+        let lease = if self.background { MCP_LEASE } else { LEASE };
+        now.saturating_duration_since(self.updated) > lease
             || (self.phase == Phase::Pending
                 && now.saturating_duration_since(self.changed) > DECISION)
     }
@@ -104,6 +141,7 @@ impl Session {
         self.decision = Uuid::new_v4();
         self.ai_key = Uuid::new_v4();
         self.activity = action;
+        self.ticket = None;
         self.frames.clear();
         self.last_sequence = 0;
     }
@@ -119,7 +157,10 @@ impl Session {
             self.transition(Phase::Paused, "接管申请已超时，AI 保持暂停");
         }
         if (self.phase == Phase::Manual
-            || (self.phase == Phase::Watching && !self.readonly && !self.frames.is_empty()))
+            || (self.phase == Phase::Watching
+                && !self.background
+                && !self.readonly
+                && !self.frames.is_empty()))
             && now
                 .saturating_duration_since(self.frames.back().map(|f| f.1).unwrap_or(self.changed))
                 > FRAME_AGE
@@ -128,7 +169,7 @@ impl Session {
         }
     }
     pub fn response(&self) -> Value {
-        let mut reply = json!({"ok":true,"phase":self.phase,"readOnly":self.readonly,"localPause":self.local_pause,"revision":self.revision,
+        let mut reply = json!({"ok":true,"phase":self.phase,"trusted":self.trusted,"readOnly":self.readonly,"localPause":self.local_pause,"revision":self.revision,
             "activity":self.activity,"code":self.id.simple().to_string()[..6].to_uppercase()});
         // The viewer daemon removes this ephemeral AI grant before forwarding to its UI.
         if self.phase == Phase::Watching && !self.readonly && self.fresh() {
@@ -142,7 +183,7 @@ impl Session {
         }
         self.frame += 1;
         self.frames.push_back((self.frame, taken, screen));
-        while self.frames.len() > 24 {
+        while self.frames.len() > 64 {
             self.frames.pop_front();
         }
         self.frame
@@ -171,7 +212,11 @@ impl Session {
         match (action, self.phase) {
             ("take", Watching | Paused) if !self.readonly => {
                 self.allowed_frame(frame, monitor)?;
-                self.transition(Requesting, "AI 已暂停，等待被控端允许接管");
+                if self.trusted {
+                    self.transition(Manual, "人工独占 · AI 已暂停");
+                } else {
+                    self.transition(Requesting, "AI 已暂停，等待被控端允许接管");
+                }
             }
             ("pause", Watching) if !self.readonly => self.transition(Paused, "AI 已暂停"),
             ("release", Manual | Requesting) => self.transition(Paused, "已释放控制，AI 保持暂停"),
@@ -215,9 +260,11 @@ impl Session {
         Ok(())
     }
     fn fresh(&self) -> bool {
-        self.frames
-            .back()
-            .is_some_and(|f| f.1.elapsed() < FRAME_AGE)
+        (self.background && self.trusted && self.ticket.is_some_and(|t| t.elapsed() < FRAME_AGE))
+            || self
+                .frames
+                .back()
+                .is_some_and(|f| f.1.elapsed() < FRAME_AGE)
     }
     pub fn allow_ai(
         &self,
@@ -261,7 +308,10 @@ impl Session {
 
 #[derive(Default)]
 pub struct Host {
+    pub(super) approval: super::controller::Approval,
     pub session: Mutex<Option<Session>>,
+    // The next AI request must not undo a user's stop or an expired pause.
+    pub(super) suspended: std::sync::atomic::AtomicBool,
     // Do not queue old actions across a hand-off. A control request waits
     // for the current operation, while new inputs use try_lock.
     pub operation: std::sync::Arc<AsyncMutex<()>>,
@@ -269,16 +319,31 @@ pub struct Host {
 }
 
 pub fn end(ctx: &ServerCtx, reason: &str) {
-    end_if(ctx, reason, |_| true);
+    suspend_if(ctx, reason, |_| true);
 }
 
 pub fn end_if(ctx: &ServerCtx, reason: &str, matches: impl FnOnce(&Session) -> bool) {
+    finish(ctx, reason, matches, false)
+}
+pub(super) fn suspend_if(ctx: &ServerCtx, reason: &str, matches: impl FnOnce(&Session) -> bool) {
+    finish(ctx, reason, matches, true)
+}
+fn finish(ctx: &ServerCtx, reason: &str, matches: impl FnOnce(&Session) -> bool, stop: bool) {
     {
         let mut slot = ctx.host.session.lock();
         if !slot.as_ref().is_some_and(matches) {
             return;
         }
+        let s = slot.as_ref().unwrap();
+        if s.trusted
+            && (stop || matches!(s.phase, Phase::Manual | Phase::Paused | Phase::Requesting))
+        {
+            ctx.host
+                .suspended
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         *slot = None;
+        ctx.state.set_remote_share_active(false);
     }
     ctx.state.cancel_inputs();
     if ctx.state.mode_fast() != TakeoverMode::Blocked {
@@ -290,20 +355,29 @@ pub fn end_if(ctx: &ServerCtx, reason: &str, matches: impl FnOnce(&Session) -> b
     }
 }
 
-pub fn notify(ctx: &ServerCtx) {
+pub fn notify(ctx: &ServerCtx, compact: bool) -> bool {
     if let Some(w) = ctx.app.get_webview_window(NOTICE) {
         let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
+        let height = if compact { STRIP_HEIGHT } else { NOTICE_HEIGHT };
+        let _ = w.set_size(tauri::LogicalSize::new(NOTICE_WIDTH, height));
+        if w.show().is_err() {
+            return false;
+        }
+        if !compact {
+            let _ = w.set_focus();
+        }
+        return true;
     }
+    false
 }
 
 pub fn watchdog(ctx: ServerCtx) {
     tauri::async_runtime::spawn(async move {
+        let mut last_layout = None;
         loop {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let readonly = ctx.state.config.read().remote_read_only;
-            let (id, expire, settled) = {
+            let (id, expire, settled, compact) = {
                 let mut slot = ctx.host.session.lock();
                 let Some(s) = slot.as_mut() else { continue };
                 let now = Instant::now();
@@ -316,16 +390,36 @@ pub fn watchdog(ctx: ServerCtx) {
                     s.id,
                     s.expired(now),
                     s.phase != Phase::Pending || s.changed.elapsed() > Duration::from_millis(800),
+                    !matches!(s.phase, Phase::Pending | Phase::Requesting),
                 )
             };
+            let window = ctx.app.get_webview_window(NOTICE);
+            let minimized = window
+                .as_ref()
+                .is_some_and(|w| w.is_minimized().unwrap_or(false));
             if expire
-                || settled
-                    && ctx
-                        .app
-                        .get_webview_window(NOTICE)
-                        .is_none_or(|w| !w.is_visible().unwrap_or(false))
+                || (settled
+                    && !minimized
+                    && window
+                        .as_ref()
+                        .is_none_or(|w| !w.is_visible().unwrap_or(false)))
             {
-                end_if(&ctx, "共享已断开", |s| s.id == id);
+                finish(
+                    &ctx,
+                    "共享已断开",
+                    |s| s.id == id && (!expire || s.expired(Instant::now())),
+                    !expire,
+                );
+            } else if !minimized
+                && last_layout != Some((id, compact))
+                && let Some(w) = window
+            {
+                let height = if compact { STRIP_HEIGHT } else { NOTICE_HEIGHT };
+                if w.set_size(tauri::LogicalSize::new(NOTICE_WIDTH, height))
+                    .is_ok()
+                {
+                    last_layout = Some((id, compact));
+                }
             }
         }
     });
@@ -354,12 +448,15 @@ pub async fn share_decide(
     decision: String,
     action: String,
 ) -> Result<(), String> {
-    if window.label() != NOTICE || !window.is_visible().unwrap_or(false) {
+    if window.label() != NOTICE
+        || !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(true)
+    {
         return Err("请在本机授权窗口中确认".into());
     }
     let nonce = Uuid::parse_str(&decision).map_err(|_| "过期的申请")?;
     if action == "stop" {
-        end_if(&ctx, "本机用户已结束共享", |s| s.decision == nonce);
+        suspend_if(&ctx, "本机用户已结束共享", |s| s.decision == nonce);
         return Ok(());
     }
     if action == "pause" {
@@ -379,6 +476,11 @@ pub async fn share_decide(
         return Err("本机仅允许观屏".into());
     }
     s.local_action(nonce, &action)?;
+    if initial && action == "allow" {
+        ctx.host
+            .suspended
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     if initial || action == "resume" {
         reset_ai(&ctx);
     }
@@ -422,6 +524,85 @@ mod tests {
         s.local_action(s.decision, "allow").unwrap();
         s.on_frame(display(), Instant::now());
         s
+    }
+    #[test]
+    fn background_grants_are_bounded_and_cannot_resume_a_handoff() {
+        let mut s = Session::new(Uuid::new_v4(), "desk".into(), false);
+        assert!(s.refresh_mcp("desk").is_err());
+        s.start_trusted();
+        assert!(s.refresh_mcp("desk").is_err());
+        s.background = true;
+        assert!(s.refresh_mcp("other").is_err());
+        assert!(s.response().get("ai_key").is_none());
+        s.refresh_mcp("desk").unwrap();
+        let key = s.ai_key.to_string();
+        let click = json!({"action":"click"});
+        assert!(s.frames.is_empty());
+        assert!(s.allow_ai(Some(&key), "cua_mouse_action", &click).is_ok());
+        assert!(s.viewer_action("take", s.revision, 0, 0).is_err());
+        assert!(s.expired(s.updated + MCP_LEASE + Duration::from_millis(1)));
+        s.ticket = Some(Instant::now() - FRAME_AGE);
+        assert!(s.allow_ai(Some(&key), "cua_mouse_action", &click).is_err());
+        s.refresh_mcp("desk").unwrap();
+        let frame = s.on_frame(display(), Instant::now());
+        s.viewer_action("take", s.revision, frame, display().monitor)
+            .unwrap();
+        let last = s.updated;
+        s.refresh_mcp("desk").unwrap();
+        assert_eq!(last, s.updated);
+        assert!(s.response().get("ai_key").is_none());
+        let frame = s.on_frame(display(), Instant::now());
+        s.viewer_action("resume", s.revision, frame, display().monitor)
+            .unwrap();
+        s.refresh_mcp("desk").unwrap();
+        assert!(
+            s.allow_ai(Some(&key), "cua_screenshot", &json!({}))
+                .is_err()
+        );
+        assert!(
+            s.allow_ai(Some(&s.ai_key.to_string()), "cua_mouse_action", &click)
+                .is_err()
+        );
+        s.local_action(s.decision, "pause").unwrap();
+        s.refresh_mcp("desk").unwrap();
+        assert!(s.response().get("ai_key").is_none());
+        s.update(Instant::now(), true);
+        assert!(s.refresh_mcp("desk").is_err());
+    }
+
+    #[test]
+    fn verified_controller_skips_both_prompts_but_preserves_local_limits() {
+        let mut s = Session::new(Uuid::new_v4(), "test".into(), false);
+        s.start_trusted();
+        assert_eq!(s.phase, Phase::Watching);
+        assert!(s.response().get("ai_key").is_none());
+        assert!(s.viewer_action("take", s.revision, 0, 1).is_err());
+        s.on_frame(display(), Instant::now());
+        let key = s.ai_key.to_string();
+        s.viewer_action("take", s.revision, s.frame, 1).unwrap();
+        assert_eq!(s.phase, Phase::Manual);
+        assert!(
+            s.allow_ai(Some(&key), "cua_screenshot", &json!({}))
+                .is_err()
+        );
+        s.on_frame(display(), Instant::now());
+        s.viewer_action("resume", s.revision, s.frame, 1).unwrap();
+        assert!(s.needs_screenshot);
+        s.local_action(s.decision, "pause").unwrap();
+        s.on_frame(display(), Instant::now());
+        assert!(s.viewer_action("take", s.revision, s.frame, 1).is_err());
+        assert!(s.viewer_action("resume", s.revision, s.frame, 1).is_err());
+        let mut view = Session::new(Uuid::new_v4(), "test".into(), true);
+        view.start_trusted();
+        view.on_frame(display(), Instant::now());
+        assert!(
+            view.viewer_action("take", view.revision, view.frame, 1)
+                .is_err()
+        );
+        assert!(
+            view.allow_ai(Some(&view.ai_key.to_string()), "cua_screenshot", &json!({}))
+                .is_err()
+        );
     }
     #[test]
     fn viewer_cannot_authorize_or_replay_a_decision() {

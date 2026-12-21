@@ -1,4 +1,4 @@
-//! Host side of an attended session. No command received here is an unrestricted tool call.
+//! Host side of a desktop session. No command received here is an unrestricted tool call.
 use super::{
     CallerContext, ServerCtx, dispatcher,
     share::{self, Phase, Screen, Session, require_session},
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub id: Uuid,
@@ -30,6 +30,8 @@ pub struct Request {
     #[serde(default)]
     pub sequence: u64,
     pub input: Option<Gesture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<String>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -152,7 +154,71 @@ pub async fn receive(
         |reason| json!({"ok":false,"error":reason}),
     )))
 }
-async fn handle(
+pub(super) async fn frame(ctx: &ServerCtx, r: &Request) -> Result<(Value, Vec<u8>), &'static str> {
+    let host = &ctx.host;
+    let readonly = ctx.state.config.read().remote_read_only;
+
+    let _guard = host.capture.clone().lock_owned().await;
+    let taken = Instant::now();
+    let revision = {
+        let mut slot = host.session.lock();
+        let s = require_session(&mut slot, r.id)?;
+        let previous = s.revision;
+        s.update(taken, readonly);
+        if s.revision != previous {
+            ctx.state.cancel_inputs();
+        }
+        s.updated = taken;
+        if s.phase == Phase::Pending {
+            return Ok((s.response(), vec![]));
+        }
+        s.revision
+    };
+    let st = ctx.state.clone();
+    let monitor = r.monitor;
+    let width = r.width.clamp(640, 1600);
+    let ((shot, jpeg), count) = tokio::task::spawn_blocking(move || {
+        let _guard = _guard;
+        let monitors = list_monitors()?;
+        let shot = capture_preview_sync(&st, monitor, width)?;
+        Ok::<_, anyhow::Error>((shot, monitors.len()))
+    })
+    .await
+    .map_err(|_| "无法获取桌面")?
+    .map_err(|_| "无法获取该显示器，请检查桌面或重新连接")?;
+    let mut slot = host.session.lock();
+    let s = require_session(&mut slot, r.id)?;
+    if s.revision != revision || taken.elapsed() >= share::FRAME_AGE {
+        return Ok((s.response(), vec![]));
+    }
+    let screen = Screen {
+        monitor: shot.monitor_index,
+        left: shot.origin_x,
+        top: shot.origin_y,
+        width: shot.physical_width,
+        height: shot.physical_height,
+    };
+    let number = s.on_frame(screen, taken);
+    let mut reply = s.response();
+    if let Some(tf) = *ctx.state.last_capture_transform.read() {
+        if s.phase == Phase::Watching
+            && tf.monitor_index == screen.monitor
+            && (tf.physical_width < screen.width || tf.physical_height < screen.height)
+        {
+            reply["region"] = json!({
+                "x":(tf.origin_x-screen.left) as f64 / screen.width as f64,
+                "y":(tf.origin_y-screen.top) as f64 / screen.height as f64,
+                "width":tf.physical_width as f64 / screen.width as f64,
+                "height":tf.physical_height as f64 / screen.height as f64,
+            });
+        }
+    }
+    reply["frame"] = json!(number);
+    reply["monitor"] = json!(shot.monitor_index);
+    reply["monitors"] = json!(count);
+    Ok((reply, jpeg))
+}
+pub(super) async fn handle(
     ctx: &ServerCtx,
     caller: &CallerContext,
     r: Request,
@@ -160,7 +226,27 @@ async fn handle(
     let host = &ctx.host;
     let readonly = ctx.state.config.read().remote_read_only;
     match r.action.as_str() {
-        "open" => {
+        "challenge" => {
+            let cfg = ctx.state.config.read();
+            let nonce = host
+                .approval
+                .issue(&cfg.trusted_controller, &caller.caller_label, r.id);
+            Ok(
+                json!({"ok":true,"nonce":nonce,"host":cfg.device_id,"mcp":true,
+                "readOnly":cfg.remote_read_only,"suspended":host.suspended.load(std::sync::atomic::Ordering::Acquire)}),
+            )
+        }
+        "mcp-key" => {
+            let mut slot = host.session.lock();
+            let Ok(s) = require_session(&mut slot, r.id) else {
+                return Ok(json!({"ok":false,"ended":true}));
+            };
+            s.update(Instant::now(), readonly);
+            s.refresh_mcp(&caller.caller_label)?;
+            Ok(s.response())
+        }
+        "open" | "mcp-open" => {
+            let background = r.action == "mcp-open";
             let _guard = host
                 .operation
                 .try_lock()
@@ -176,79 +262,71 @@ async fn handle(
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                     .take(32)
                     .collect();
-                slot.insert(Session::new(r.id, label, readonly)).response()
+                let cfg = ctx.state.config.read();
+                let trusted = host.approval.verify(
+                    &cfg.trusted_controller,
+                    &caller.caller_label,
+                    &cfg.device_id,
+                    r.id,
+                    r.proof.as_deref(),
+                    background,
+                ) && !host.suspended.load(std::sync::atomic::Ordering::Acquire);
+                if background
+                    && (!trusted
+                        || cfg.remote_read_only
+                        || matches!(
+                            ctx.state.mode_fast(),
+                            TakeoverMode::Blocked | TakeoverMode::Yielded
+                        ))
+                {
+                    return Err("被控端未允许后台 MCP");
+                }
+                let s = slot.insert(Session::new(r.id, label, cfg.remote_read_only));
+                drop(cfg);
+                if trusted {
+                    s.start_trusted();
+                    if background {
+                        s.background = true;
+                        if let Err(err) = s.refresh_mcp(&caller.caller_label) {
+                            *slot = None;
+                            return Err(err);
+                        }
+                        s.activity = "已验证主控 · MCP 已连接";
+                    }
+                    share::reset_ai(ctx);
+                    ctx.state.set_session_mode(
+                        true,
+                        TakeoverMode::Thinking,
+                        Some(s.activity.into()),
+                        true,
+                    );
+                }
+                ctx.state.set_remote_share_active(true);
+                s.response()
             };
-            share::notify(ctx);
+            if !share::notify(ctx, reply["trusted"] == true) {
+                share::end_if(ctx, "无法显示共享状态", |s| s.id == r.id);
+                return Err("无法显示被控端状态条");
+            }
+            let mut reply = reply;
+            reply["v3"] = json!(true);
             Ok(reply)
+        }
+        "user-stop" => {
+            share::suspend_if(ctx, "主控用户已停止共享", |s| s.id == r.id);
+            Ok(json!({"ok":true,"phase":"ended"}))
         }
         "stop" => {
             share::end_if(ctx, "主控端结束共享", |s| s.id == r.id);
             Ok(json!({"ok":true,"phase":"ended"}))
         }
+        "v3" => super::v3::offer(ctx, caller, r.id),
         "frame" => {
-            let _guard = host
-                .capture
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| "正在刷新画面")?;
-            let taken = Instant::now();
-            let revision = {
-                let mut slot = host.session.lock();
-                let s = require_session(&mut slot, r.id)?;
-                let previous = s.revision;
-                s.update(taken, readonly);
-                if s.revision != previous {
-                    ctx.state.cancel_inputs();
-                }
-                s.updated = taken;
-                if s.phase == Phase::Pending {
-                    return Ok(s.response());
-                }
-                s.revision
-            };
-            let st = ctx.state.clone();
-            let monitor = r.monitor;
-            let width = r.width.clamp(640, 1600);
-            let (shot, count) = tokio::task::spawn_blocking(move || {
-                let _guard = _guard;
-                let monitors = list_monitors()?;
-                let shot = capture_preview_sync(&st, monitor, width)?;
-                Ok::<_, anyhow::Error>((shot, monitors.len()))
-            })
-            .await
-            .map_err(|_| "无法获取桌面")?
-            .map_err(|_| "无法获取该显示器，请检查桌面或重新连接")?;
-            let mut slot = host.session.lock();
-            let s = require_session(&mut slot, r.id)?;
-            if s.revision != revision || taken.elapsed() >= share::FRAME_AGE {
-                return Ok(s.response());
+            use base64::Engine;
+            let (mut reply, data) = frame(ctx, &r).await?;
+            if !data.is_empty() {
+                reply["image"] = json!(base64::engine::general_purpose::STANDARD.encode(data));
             }
-            let screen = Screen {
-                monitor: shot.monitor_index,
-                left: shot.origin_x,
-                top: shot.origin_y,
-                width: shot.physical_width,
-                height: shot.physical_height,
-            };
-            let number = s.on_frame(screen, taken);
-            let mut reply = s.response();
-            if let Some(tf) = *ctx.state.last_capture_transform.read() {
-                if s.phase == Phase::Watching
-                    && tf.monitor_index == screen.monitor
-                    && (tf.physical_width < screen.width || tf.physical_height < screen.height)
-                {
-                    reply["region"] = json!({
-                        "x":(tf.origin_x-screen.left) as f64 / screen.width as f64,
-                        "y":(tf.origin_y-screen.top) as f64 / screen.height as f64,
-                        "width":tf.physical_width as f64 / screen.width as f64,
-                        "height":tf.physical_height as f64 / screen.height as f64,
-                    });
-                }
-            }
-            reply["frame"] = json!(number);
-            reply["monitor"] = json!(shot.monitor_index);
-            reply["monitors"] = json!(count);
-            reply["image"] = Value::String(shot.base64_data);
             Ok(reply)
         }
         "input" => {
@@ -312,8 +390,8 @@ async fn handle(
                 );
                 s.response()
             };
-            if r.action == "take" {
-                share::notify(ctx);
+            if r.action == "take" && reply["phase"] == "requesting" {
+                share::notify(ctx, false);
             }
             Ok(reply)
         }

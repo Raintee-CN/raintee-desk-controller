@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
+  import DeskIcon from "./DeskIcon.svelte";
+  import RelaySetup from "./RelaySetup.svelte";
   import { api } from "../api";
   import type { DeviceRoster, RemoteHostInfo } from "../types";
 
   let {
-    onPatchConfig, current, locked, onPreview, onRemove,
+    onPatchConfig, onSettings, current, locked, sessionActive, onPreview, onRemove,
   }: {
+    onSettings: () => void;
     current: string;
     locked: boolean;
+    sessionActive: boolean;
     onPreview: (device: string, follow: boolean) => void;
     onRemove: (device: string) => void;
-    onPatchConfig: (patch: Record<string, unknown>) => Promise<void> | void;
+    onPatchConfig: (patch: Record<string, unknown>) => Promise<boolean>;
   } = $props();
 
   let hostInfo = $state<RemoteHostInfo>({
@@ -26,6 +30,7 @@
     pair_string: "",
     relay_enabled: false,
     relay_url: "",
+    relay_setup_pending: false,
     relay_connected: false,
     relay_endpoint: "",
     relay_pair_string: "",
@@ -42,32 +47,119 @@
   let statusMsg = $state<string | null>(null);
   let copyCodeDone = $state(false);
   let pingMap = $state<Record<string, string>>({});
-  let showAdvanced = $state(false);
-  let pairInput = $state("");
-  let relayDraft = $state<string | null>(null);
-
-  async function refreshAll() {
+  let codeField: HTMLInputElement;
+  let more = $state("");
+  let connecting = $state(false);
+  export function focusCode() { codeField.focus(); }
+  async function connect(event: SubmitEvent, pair = false) {
+    event.preventDefault();
+    if (locked || connecting) return;
+    connecting = true;
     try {
-      const [infoRes, devRes] = await Promise.all([api.remoteInfo(), api.listDevices()]);
-      if (infoRes.ok) hostInfo = infoRes;
-      if (devRes.ok && devRes.roster) roster = devRes.roster;
+      if (pair) await importByPairString();
+      else await connectByCodeAndPin();
+    } catch { statusMsg = "连接失败，请检查本机服务。"; }
+    finally { connecting = false; }
+  }
+  let pairInput = $state("");
+
+  let loaded = $state(false);
+  let pinBusy = $state(false);
+  let trustInput = $state("");
+  let trustMessage = $state("");
+  let savingTrust = $state(false);
+  async function copyControllerCode() {
+    if (!hostInfo.controller_code) return;
+    try {
+      await navigator.clipboard.writeText(hostInfo.controller_code);
+      trustMessage = "已复制，请在被控端粘贴。";
+    } catch { trustMessage = "复制失败，请检查剪贴板权限。"; }
+  }
+  async function setTrust(code: string) {
+    if (savingTrust || !loaded) return;
+    if (code && (!/^LK-[0-9]{3}-[0-9]{3}\.[A-Za-z0-9_-]{43}$/.test(code) ||
+        code.split(".")[0] === hostInfo.device_id)) {
+      trustMessage = "请粘贴另一台主控机的完整信任码。";
+      return;
+    }
+    savingTrust = true;
+    try {
+      if (!await onPatchConfig({trusted_controller: code})) {
+        trustMessage = "未保存，请检查主控信任码。";
+        return;
+      }
+      trustInput = "";
+      await refreshHost();
+      trustMessage = code ? "已保存，配对后可直接连接。" : "已撤销，下次连接需确认。";
+    } finally { savingTrust = false; }
+  }
+  let setup = $state<"first" | "manual" | null>(null);
+  let prompted = false;
+  let setupButton = $state<HTMLButtonElement>();
+  let advancedButton: HTMLButtonElement;
+  const emptyRelay = $derived(loaded && !hostInfo.relay_enabled && !hostInfo.relay_url.trim());
+  const setupBusy = $derived(locked || sessionActive);
+
+  function promptIfNeeded() {
+    if (prompted || setup || !emptyRelay || !hostInfo.relay_setup_pending || setupBusy ||
+        document.hidden || !document.hasFocus() || document.querySelector("dialog[open]")) return;
+    prompted = true;
+    setup = "first";
+  }
+
+  async function finishSetup(advanced: boolean) {
+    setup = null;
+    prompted = true;
+    if (advanced) return onSettings();
+    void refreshAll();
+    await tick();
+    (setupButton ?? advancedButton)?.focus({ preventScroll: true });
+  }
+
+  let infoRequest = 0;
+  async function refreshHost() {
+    const id = ++infoRequest;
+    try {
+      const info = await api.remoteInfo();
+      if (id !== infoRequest || !info.ok) return;
+      hostInfo = info;
+      loaded = true;
+      promptIfNeeded();
     } catch {
-      // ignore transient
+      // A failed request is never evidence of a fresh installation.
     }
   }
 
-  async function refreshPin() {
-    const res = await api.refreshTempPin();
-    if (res.ok) {
-      hostInfo = res;
-      statusMsg = "已生成新的 6 位临时验证码，旧验证码立即失效";
-      setTimeout(() => (statusMsg = null), 2400);
+  async function refreshAll() {
+    const host = refreshHost();
+    try {
+      const devRes = await api.listDevices();
+      if (devRes.ok && devRes.roster) roster = devRes.roster;
+    } catch {
+      // Retry the roster independently of the local configuration.
     }
+    await host;
+  }
+
+  async function refreshPin() {
+    if (pinBusy) return;
+    pinBusy = true;
+    try {
+      const res = await api.refreshTempPin();
+      if (!res.ok) throw new Error();
+      infoRequest++;
+      hostInfo = res;
+      copyCodeDone = false;
+      statusMsg = "已生成新的临时验证码，旧验证码立即失效。";
+      setTimeout(() => statusMsg = null, 2400);
+    } catch { statusMsg = "刷新失败，请检查本机服务。"; }
+    finally { pinBusy = false; }
   }
 
   async function copyCodeAndPin() {
     const txt = `灵控识别码：${hostInfo.device_id}\n6位临时验证码：${hostInfo.temp_pin}`;
-    await navigator.clipboard.writeText(txt);
+    try { await navigator.clipboard.writeText(txt); }
+    catch { statusMsg = "复制失败，请手动选择识别码和验证码。"; return; }
     copyCodeDone = true;
     setTimeout(() => (copyCodeDone = false), 1800);
   }
@@ -93,7 +185,7 @@
     }
     if (addRes.roster) roster = addRes.roster;
     const newId = addRes.device_id as string;
-    statusMsg = "配对成功，已切换 AI 目标并申请观屏。";
+    statusMsg = "配对成功，已切换 AI 目标，正在连接画面。";
     remoteCodeInput = remotePinInput = remoteNameInput = "";
     onPreview(newId, true);
     setTimeout(() => (statusMsg = null), 3500);
@@ -126,256 +218,188 @@
     const res = await api.manageDevices({ action: "remove", device_id: deviceId });
     if (res.ok && res.roster) {
       roster = res.roster;
+      more = "";
       onRemove(deviceId);
     }
   }
 
   async function pingDevice(deviceId: string) {
     pingMap[deviceId] = "测速中…";
-    const res = await api.manageDevices({ action: "ping", device_id: deviceId });
+    const res = await api.manageDevices({ action: "ping", device_id: deviceId }).catch(() => ({ ok: false }));
     if (res.ok) pingMap[deviceId] = `在线 ${res.latency_ms}ms`;
     else if (res.status_code === 503) pingMap[deviceId] = "对方离线 (503)";
     else if (res.status_code === 401) pingMap[deviceId] = "验证码已过期 (401)";
     else pingMap[deviceId] = "不可达";
   }
 
-  async function toggleRelayEnabled(enabled: boolean) {
-    await onPatchConfig({ relay_enabled: enabled });
-    setTimeout(refreshAll, 600);
-  }
-
-  async function toggleRemoteReadOnly(readOnly: boolean) {
-    await onPatchConfig({ remote_read_only: readOnly });
-    await refreshAll();
-  }
-
-  async function saveRelayUrl() {
-    if (relayDraft === null) return;
-    const draft = relayDraft;
-    await onPatchConfig({ relay_url: draft.trim() });
-    await refreshAll();
-    if (relayDraft === draft) relayDraft = null;
+  async function toggleRemoteReadOnly(input: HTMLInputElement) {
+    if (!await onPatchConfig({ remote_read_only: input.checked })) input.checked = hostInfo.remote_read_only;
+    await refreshHost();
   }
 
   onMount(() => {
     refreshAll();
-    const t = setInterval(refreshAll, 3500);
-    return () => clearInterval(t);
+    const t = setInterval(() => { if (!document.hidden) void refreshAll(); }, 3500);
+    window.addEventListener("focus", promptIfNeeded);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("focus", promptIfNeeded);
+    };
   });
 </script>
 
-<!-- Section 1: This Device Identity Card (ToDesk/RustDesk style) -->
-<div class="p-4 rounded-lg bg-[#1B2230] border border-white/10 space-y-3">
-  <div class="flex items-center justify-between">
-    <span class="font-semibold text-white">本机远控凭据</span>
+<section class="card stack">
+  <header class="line between">
+    <h2 class="title">本机设备</h2>
     {#if hostInfo.relay_enabled && hostInfo.relay_connected}
-      <span class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[10px] font-medium">
-        云中继已在线
-      </span>
+      <span class="pill good">中继在线</span>
     {:else if hostInfo.relay_enabled}
-      <span class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px]">
-        正在连接中继…
-      </span>
+      <span class="pill warn">正在连接中继</span>
     {:else}
-      <span class="px-2 py-0.5 rounded bg-white/6 text-[#94A3B8] text-[10px]">中继未开启</span>
+      <span class="pill">{loaded ? "中继未开启" : "正在读取"}</span>
+    {/if}
+  </header>
+  <div class="credentials inset">
+    <div><span class="soft">识别码</span><strong>{hostInfo.device_id}</strong></div>
+    <div>
+      <div class="line between"><span class="soft">临时验证码</span>
+        <button class="refresh" aria-label="刷新验证码" title="刷新验证码" disabled={!loaded || pinBusy} onclick={refreshPin}>
+          <DeskIcon name="refresh" size={14}/></button>
+      </div>
+      <strong class="pin">{hostInfo.temp_pin}</strong>
+    </div>
+  </div>
+  <div class="line between">
+    <button class="btn" disabled={!loaded || pinBusy} onclick={copyCodeAndPin}><DeskIcon name="copy" size={14} />
+      {copyCodeDone ? "已复制" : "复制识别码和验证码"}</button>
+    <label class="choice"><input type="checkbox" disabled={!loaded} checked={hostInfo.remote_read_only}
+      onchange={(e) => toggleRemoteReadOnly(e.currentTarget)} />仅观屏</label>
+  </div>
+  <details class="trust divider">
+    <summary>免确认连接 <span class="soft">{hostInfo.trusted_controller_id || "未设置"}</span></summary>
+    <div class="stack trust-settings">
+      {#if hostInfo.trusted_controller_id}
+        <p class="note">此主控配对后可直接观屏{hostInfo.remote_read_only ? "，无法操作键鼠" : "、使用 AI 和接管键鼠"}。撤销会结束当前共享。</p>
+        <button class="btn compact danger" disabled={savingTrust} onclick={() => setTrust("")}>撤销免确认</button>
+      {:else}
+        <p class="note">在主控机复制信任码，在被控机粘贴。仅信任自己的主控，配对后它可直接观屏和操作键鼠。「仅观屏」仍有效。</p>
+        <form class="line" onsubmit={(e) => { e.preventDefault(); if (trustInput.trim()) void setTrust(trustInput.trim()); }}>
+          <input class="field mono" bind:value={trustInput} placeholder="粘贴主控信任码"
+            aria-label="主控信任码" autocomplete="off" spellcheck="false" required />
+          <button class="btn" disabled={!loaded || savingTrust || !trustInput.trim()}>信任主控</button>
+        </form>
+      {/if}
+      <button class="btn compact" disabled={!hostInfo.controller_code} onclick={copyControllerCode}>复制本机信任码</button>
+      {#if trustMessage}<p class="note" role="status">{trustMessage}</p>{/if}
+    </div>
+  </details>
+  <div class="line between divider">
+    {#if emptyRelay}
+      <button class="btn compact" bind:this={setupButton} disabled={setupBusy} onclick={() => setup = "manual"}>配置中继</button>
+    {:else}
+      <span class="soft clip">{hostInfo.device_name}</span>
+    {/if}
+    <button bind:this={advancedButton} class="btn flat compact" disabled={locked} onclick={onSettings}>
+      <DeskIcon name="settings" size={14} />连接设置</button>
+  </div>
+</section>
+
+<section class="card stack">
+  <h2 class="title">连接其他设备</h2>
+  <form class="stack" onsubmit={(e) => connect(e)}>
+    <input bind:this={codeField} class="field mono" type="text" bind:value={remoteCodeInput}
+      autocomplete="off" required aria-label="对方识别码" placeholder="对方识别码" />
+    <input class="field mono" type="password" autocomplete="off" maxlength="38" required
+      bind:value={remotePinInput} aria-label="临时验证码" placeholder="6 位临时验证码" />
+    <div class="line">
+      <input type="text" class="field" bind:value={remoteNameInput} aria-label="设备备注" placeholder="设备备注（选填）" />
+      <button class="btn primary" disabled={locked || connecting}>{connecting ? "连接中…" : "立即连接"}</button>
+    </div>
+  </form>
+  <details>
+    <summary class="soft">使用局域网配对串</summary>
+    <form class="line pair" onsubmit={(e) => connect(e,true)}>
+      <input class="field" type="password" autocomplete="off" required bind:value={pairInput}
+        aria-label="局域网配对串" placeholder="粘贴配对串" />
+      <button class="btn" disabled={locked || connecting}>导入连接</button>
+    </form>
+  </details>
+  {#if statusMsg}<p class="notice-text" role="status">{statusMsg}</p>{/if}
+</section>
+
+<section class="card stack">
+  <header class="line between">
+    <h2 class="title">已配对设备</h2><span class="soft">{roster.devices.length} 台</span>
+  </header>
+  <div class="line between">
+    <span class="clip">本机 · {hostInfo.device_name}</span>
+    {#if roster.active_device_id === "local"}
+      <span class="pill accent">当前目标</span>
+    {:else}
+      <button class="btn compact" disabled={locked} onclick={() => useDevice("local")}>切回本机</button>
     {/if}
   </div>
-
-  <div class="grid grid-cols-2 gap-2.5">
-    <div class="p-2.5 rounded bg-[#10141D] border border-white/8">
-      <div class="text-[10px] text-[#8C97A8]">本机设备识别码</div>
-      <div class="text-lg font-mono font-bold text-white tracking-wider mt-0.5 select-all">
-        {hostInfo.device_id}
-      </div>
-    </div>
-    <div class="p-2.5 rounded bg-[#10141D] border border-[#FF6A1A]/35">
-      <div class="flex items-center justify-between text-[10px] text-[#8C97A8]">
-        <span>6 位临时验证码</span>
-        <button onclick={refreshPin} class="text-[#FF9852] hover:text-white cursor-pointer">
-          刷新
-        </button>
-      </div>
-      <div class="text-lg font-mono font-bold text-[#FF8C42] tracking-widest mt-0.5 select-all">
-        {hostInfo.temp_pin}
-      </div>
-    </div>
-  </div>
-
-  <div class="flex items-center gap-2">
-    <button
-      onclick={copyCodeAndPin}
-      class="flex-1 py-1.5 rounded-md bg-[#FF6A1A] hover:bg-[#FF7D33] text-white font-medium motion-safe:transition cursor-pointer"
-    >
-      {copyCodeDone ? "已复制识别码与 6 位验证码" : "一键复制识别码 + 验证码"}
-    </button>
-    <label class="flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-[#10141D] border border-white/8 text-[11px] text-[#CBD5E1] cursor-pointer shrink-0">
-      <input
-        type="checkbox"
-        checked={hostInfo.remote_read_only}
-        onchange={(e) => toggleRemoteReadOnly((e.target as HTMLInputElement).checked)}
-        class="accent-[#FF6A1A]"
-      />
-      仅观屏
-    </label>
-  </div>
-</div>
-
-<!-- Section 2: Connect Remote Device by Code + 6-Digit PIN -->
-<div class="p-3.5 rounded-lg bg-[#1B2230] border border-white/8 space-y-2.5">
-  <div class="font-medium text-white">远控其他设备（输入识别码 + 6 位验证码）</div>
-
-  <div class="grid grid-cols-2 gap-2">
-    <input
-      type="text"
-      bind:value={remoteCodeInput}
-      placeholder="对方识别码（6 位数字）"
-      class="min-w-0 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/12 text-white placeholder:text-slate-500 text-xs font-mono focus:outline-none focus:border-[#FF6A1A]"
-    />
-    <input
-      type="password" autocomplete="off"
-      bind:value={remotePinInput}
-      maxlength="38"
-      placeholder="6 位数字验证码"
-      onkeydown={(e) => e.key === "Enter" && connectByCodeAndPin()}
-      class="min-w-0 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/12 text-[#FF9852] placeholder:text-slate-500 text-xs font-mono focus:outline-none focus:border-[#FF6A1A]"
-    />
-  </div>
-
-  <div class="flex gap-2">
-    <input
-      type="text"
-      bind:value={remoteNameInput}
-      placeholder="可选：备注别名（如 公司电脑）"
-      onkeydown={(e) => e.key === "Enter" && connectByCodeAndPin()}
-      class="min-w-0 flex-1 px-2.5 py-1.5 rounded bg-[#0E121B] border border-white/10 text-white placeholder:text-slate-500 text-xs"
-    />
-    <button
-      disabled={locked} onclick={connectByCodeAndPin}
-      class="px-4 py-1.5 rounded bg-[#FF6A1A] hover:bg-[#FF7D33] text-white font-medium cursor-pointer shrink-0"
-    >
-      立即连接
-    </button>
-  </div>
-
-  {#if statusMsg}
-    <div class="text-[11px] text-[#67E8F9]">{statusMsg}</div>
-  {/if}
-</div>
-
-<!-- Section 3: Device Roster -->
-<div class="p-3.5 rounded-lg bg-[#1B2230] border border-white/8 space-y-2">
-  <div class="flex items-center justify-between">
-    <span class="font-medium text-white">已配对设备</span>
-    <button
-      aria-expanded={showAdvanced}
-      onclick={() => (showAdvanced = !showAdvanced)}
-      class="text-[11px] text-[#8C97A8] hover:text-white cursor-pointer"
-    >
-      {showAdvanced ? "收起高级设置" : "高级/中继设置"}
-    </button>
-  </div>
-
-  <p class="text-[11px] leading-relaxed text-slate-400">
-    {locked ? "接管期间已锁定当前设备。" : "观屏会固定画面。切换控制会同时更改 AI 和 CLI 的默认设备。"}
-  </p>
-  <div class="space-y-1.5">
-    <div class="flex items-center justify-between gap-2 p-2 rounded bg-[#11151E] border {roster.active_device_id === 'local' ? 'border-[#FF6A1A]/55' : 'border-white/6'}">
-      <div>
-        <div class="text-white/95 font-medium">本机 ({hostInfo.device_name})</div>
-        <div class="text-[10px] text-[#64748B]">127.0.0.1:{hostInfo.port} · 默认本地执行</div>
-      </div>
-      {#if roster.active_device_id === "local"}
-        <span class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 text-[#FF9852] text-[10px] font-medium">当前目标</span>
-      {:else}
-        <button disabled={locked} onclick={() => useDevice("local")} class="px-2.5 py-1 rounded bg-white/8 hover:bg-white/16 text-white text-[10px] cursor-pointer">
-          切回本机
-        </button>
-      {/if}
-    </div>
-
-    {#each roster.devices as dev}
-      <div class="p-2 rounded bg-[#11151E] border {roster.active_device_id === dev.id ? 'border-[#FF6A1A]/55' : 'border-white/6'} space-y-1">
-        <div class="flex items-center justify-between gap-2">
-          <div class="min-w-0">
-            <div class="text-white/95 font-medium truncate">{dev.name}</div>
-            <div class="text-[10px] text-[#64748B] truncate font-mono">{dev.id}</div>
-          </div>
-          <div class="flex items-center gap-1.5 shrink-0">
-            <button disabled={locked} onclick={() => onPreview(dev.id, false)}
-              class="rounded bg-[#245461] text-cyan-100 text-[11px] px-2 py-1 hover:bg-[#306C79]">
-              {current === dev.id ? "查看" : "观屏"}
-            </button>
-            <button onclick={() => pingDevice(dev.id)} class="px-2 py-0.5 rounded bg-white/6 hover:bg-white/14 text-[#67E8F9] text-[10px] cursor-pointer">
-              测速
-            </button>
-            {#if roster.active_device_id === dev.id}
-              <span class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 text-[#FF9852] text-[10px] font-medium">当前目标</span>
-            {:else}
-              <button disabled={locked} onclick={() => useDevice(dev.id)} class="px-2 py-0.5 rounded bg-[#FF6A1A]/20 hover:bg-[#FF6A1A]/35 text-[#FF9852] text-[10px] cursor-pointer">
-                切换控制
-              </button>
-            {/if}
-            <button disabled={locked} aria-label={"移除 " + dev.name} onclick={() => removeDevice(dev.id)} class="px-1 text-slate-400 hover:text-red-400 cursor-pointer">×</button>
-          </div>
+  {#each roster.devices as dev (dev.id)}
+    <div class="device divider">
+      <div class="line between">
+        <div class="name">
+          <div class="clip" title={dev.name}>{dev.name}</div>
+          <div class="clip soft">{dev.id}</div>
         </div>
-        {#if pingMap[dev.id]}
-          <div class="text-[10px] text-[#94A3B8]">连通状态：{pingMap[dev.id]}</div>
-        {/if}
+        <div class="line">
+          <button class="btn compact" disabled={locked} onclick={() => onPreview(dev.id, false)}>
+            {current === dev.id ? "查看" : "观屏"}</button>
+          <button class="btn compact flat" aria-expanded={more === dev.id} aria-label={"更多操作 " + dev.name}
+            onclick={() => more = more === dev.id ? "" : dev.id}><DeskIcon name="more"/></button>
+        </div>
       </div>
-    {/each}
-  </div>
-
-  {#if showAdvanced}
-    <div class="pt-2 border-t border-white/8 space-y-2 text-[11px]">
-      <label class="flex items-center justify-between cursor-pointer">
-        <span class="text-[#CBD5E1]">允许受信任局域网内的设备申请共享</span>
-        <input type="checkbox" checked={hostInfo.remote_access_enabled} class="accent-[#FF6A1A]"
-          onchange={async (e) => {
-            await onPatchConfig({ remote_access_enabled: e.currentTarget.checked });
-            await refreshAll();
-          }} />
-      </label>
-      {#if hostInfo.remote_access_enabled}
-        <button class="px-2.5 py-1.5 rounded bg-white/10 text-white hover:bg-white/15"
-          onclick={async () => {
-            await navigator.clipboard.writeText(hostInfo.pair_string);
-            statusMsg = "已复制含长期凭据的配对串，请仅私下发给可信设备。";
-          }}>复制本机局域网配对串（含密钥）</button>
-        <p class="text-amber-200">局域网直连使用 HTTP，请只在可信隔离网络中使用。</p>
+      {#if roster.active_device_id === dev.id}
+        <span class="pill accent">当前目标</span>
+      {:else}
+        <button class="btn compact flat" disabled={locked} onclick={() => useDevice(dev.id)}>设为 AI 目标</button>
       {/if}
-      <label class="flex items-center gap-2">
-        <span class="text-[#8C97A8] shrink-0">中继地址</span>
-        <input
-          type="url"
-          placeholder="填写可信中继地址"
-          value={relayDraft ?? hostInfo.relay_url}
-          oninput={(e) => (relayDraft = e.currentTarget.value)}
-          onblur={saveRelayUrl}
-          onkeydown={(e) => e.key === "Enter" && e.currentTarget.blur()}
-          class="min-w-0 flex-1 px-2 py-1 rounded bg-[#0E121B] border border-white/10 text-[#CBD5E1] font-mono tabular-nums focus-visible:outline-2 focus-visible:outline-orange-400"
-        />
-      </label>
-      <label class="flex items-center justify-between cursor-pointer">
-        <span class="text-[#CBD5E1]">启动时连接中继</span>
-        <input
-          type="checkbox"
-          disabled={!(relayDraft ?? hostInfo.relay_url).trim()}
-          checked={hostInfo.relay_enabled}
-          onchange={(e) => toggleRelayEnabled((e.target as HTMLInputElement).checked)}
-          class="accent-[#FF6A1A]"
-        />
-      </label>
-      <div class="flex gap-1.5">
-        <input
-          type="password" autocomplete="off"
-          bind:value={pairInput}
-          placeholder="或粘贴完整配对串 lingkong://..."
-          class="min-w-0 flex-1 px-2 py-1 rounded bg-[#0E121B] border border-white/10 text-white"
-        />
-        <button disabled={locked} onclick={importByPairString} class="px-2.5 py-1 rounded bg-white/10 text-white cursor-pointer">
-          导入
-        </button>
-      </div>
+      {#if more === dev.id}
+        <div class="line wrap">
+          <button class="btn compact" onclick={() => pingDevice(dev.id)}>测速</button>
+          <button class="btn compact danger" disabled={locked} onclick={() => removeDevice(dev.id)}>移除设备</button>
+          <span role="status" class="soft">{pingMap[dev.id] || ""}</span>
+        </div>
+      {/if}
     </div>
-  {/if}
-</div>
+  {/each}
+  <p class="note">{locked ? "接管期间已锁定当前设备。" : roster.devices.length ?
+    "观屏只固定画面。设置目标会同时切换 AI 和 CLI 的默认设备。" : "配对成功后，可以在这里观屏或切换 AI 目标。"}</p>
+</section>
+{#if setup}
+  <RelaySetup firstRun={setup === "first"} online={hostInfo.relay_enabled && hostInfo.relay_connected}
+    refresh={refreshHost} finish={finishSetup} />
+{/if}
+
+<style>
+  section + section { margin-top: 12px; }
+  @media (max-height: 700px) and (min-width: 721px) {
+    section + section { margin-top: 8px; }
+    section.card.stack { padding: 10px 12px; gap: 7px; }
+    .card .divider { padding-top: 6px; }
+    .card .inset { padding: 8px 10px; }
+    .card form.stack { gap: 6px; }
+  }
+  section.card { padding: 14px; gap: 11px; }
+  .trust summary { cursor: pointer; color: var(--text-main); }
+  .trust summary span { margin-inline-start: 6px; font-variant-numeric: tabular-nums; }
+  .trust summary:focus-visible { outline: 2px solid var(--theme-info); outline-offset: 2px; }
+  .trust-settings { padding-top: 8px; gap: 8px; min-width: 0; }
+  .trust-settings input { flex: 1; min-width: 0; }
+  .credentials { display: grid; grid-template-columns: 1.15fr 1fr; gap: 10px; }
+  .credentials > div + div { padding-left: 12px; border-left: 1px solid var(--theme-line); }
+  strong { display: block; margin-top: 3px; font: 600 17px/1.5 var(--mono-font); letter-spacing: .02em; user-select: all; }
+  .pin { color: var(--theme-primary); letter-spacing: .12em; }
+  .refresh { color: var(--text-muted); padding: 2px 4px; border-radius: 5px; }
+  .refresh:hover { color: var(--theme-primary); }
+  form.stack { gap: 9px; }
+  .pair { padding-top: 10px; }
+  .name { min-width: 0; }
+  .device { display: grid; gap: 7px; justify-items: start; }
+  .device > .line { width: 100%; }
+  .choice { font-size: 12px; gap: 6px; }
+</style>

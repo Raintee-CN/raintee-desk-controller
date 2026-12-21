@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod demo;
 mod relay_client;
 mod server;
 mod updates;
@@ -102,7 +101,9 @@ fn main() {
     let state_for_setup = state.clone();
     let token_for_setup = auth_token.clone();
 
+    use server::relay_setup::relay_setup;
     use server::share::{share_decide, share_notice};
+    use server::ssh::ssh_control;
     use updates::{update_cancel, update_check, update_download, update_install, update_status};
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -110,6 +111,8 @@ fn main() {
         .manage(AuthTokenState(auth_token))
         .invoke_handler(tauri::generate_handler![
             get_daemon_auth,
+            relay_setup,
+            ssh_control,
             share_notice,
             share_decide,
             update_status,
@@ -123,13 +126,20 @@ fn main() {
 
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = win_overlay::set_overlay_capture_visibility(&main_win, true);
-                if start_background {
-                    let _ = main_win.hide();
+                if !start_background {
+                    let _ = main_win.show();
                 }
                 let main_clone = main_win.clone();
                 main_win.on_window_event(move |ev| {
+                    if let tauri::WindowEvent::Focused(true) = ev {
+                        let _ = main_clone.emit_to("main", "viewer-visible", ());
+                    }
                     if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
                         api.prevent_close();
+                        if let Some(ctx) = main_clone.try_state::<server::ServerCtx>() {
+                            ctx.ssh.end(true);
+                        }
+                        let _ = main_clone.emit_to("main", "ssh-closed", ());
                         let _ = main_clone.emit_to("main", "viewer-closed", ());
                         let _ = main_clone.hide();
                     }
@@ -152,7 +162,8 @@ fn main() {
             .visible(true)
             .build()?;
 
-            let _ = win_overlay::configure_overlay_window(&overlay_win, true);
+            let exclude = state_for_setup.config.read().exclude_hud_from_capture;
+            let _ = win_overlay::configure_overlay_window(&overlay_win, exclude);
 
             let notice = WebviewWindowBuilder::new(
                 app,
@@ -160,15 +171,25 @@ fn main() {
                 WebviewUrl::App("index.html?view=share".into()),
             )
             .title("灵控 · 桌面共享")
-            .inner_size(416.0, 148.0)
+            .inner_size(server::share::NOTICE_WIDTH, server::share::NOTICE_HEIGHT)
             .resizable(false)
-            .minimizable(false)
+            .minimizable(true)
             .maximizable(false)
             .always_on_top(true)
             .focused(false)
             .visible(false)
             .build()?;
             let _ = win_overlay::set_overlay_capture_visibility(&notice, true);
+            // Anchor only at startup. Dragging the title bar sets the user's
+            // preferred position for subsequent shares in this process.
+            if let (Ok(Some(m)), Ok(size)) = (notice.primary_monitor(), notice.outer_size()) {
+                let area = m.work_area();
+                let inset = (16.0 * m.scale_factor()).round() as i32;
+                let x = area.position.x
+                    + (area.size.width as i32 - size.width as i32 - inset).max(0);
+                let y = area.position.y + inset;
+                let _ = notice.set_position(tauri::PhysicalPosition::new(x, y));
+            }
             let notice_app = handle.clone();
             notice.on_window_event(move |ev| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = ev {
@@ -186,24 +207,16 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let demo_item = MenuItem::with_id(
-                app,
-                "run_demo",
-                "▶ 一键演练橙光接管与轨迹特效",
-                true,
-                None::<&str>,
-            )?;
             let stop_item = MenuItem::with_id(
                 app,
                 "stop_takeover",
-                "⏹ 立即停止 AI 接管",
+                "立即停止共享与接管",
                 true,
                 None::<&str>,
             )?;
             let quit_item =
                 MenuItem::with_id(app, "quit_app", "退出 LingKong 灵控", true, None::<&str>)?;
-            let tray_menu =
-                Menu::with_items(app, &[&show_item, &demo_item, &stop_item, &quit_item])?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &stop_item, &quit_item])?;
 
             let st_tray = state_for_setup.clone();
             let icon = app.default_window_icon().cloned().unwrap();
@@ -219,24 +232,9 @@ fn main() {
                             let _ = w.set_focus();
                         }
                     }
-                    "run_demo" => {
-                        let Some(ctx) = app_h.try_state::<server::ServerCtx>() else {
-                            return;
-                        };
-                        let Ok(guard) = ctx.host.operation.clone().try_lock_owned() else {
-                            return;
-                        };
-                        if ctx.host.session.lock().is_some() {
-                            return;
-                        }
-                        let st = st_tray.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _guard = guard;
-                            let _ = demo::run_live_demo_choreography(st).await;
-                        });
-                    }
                     "stop_takeover" => {
                         if let Some(ctx) = app_h.try_state::<server::ServerCtx>() {
+                            ctx.ssh.end(false);
                             server::share::end(&ctx, "已从托盘终止桌面共享");
                         }
                         st_tray.cancel_inputs();
@@ -248,6 +246,9 @@ fn main() {
                         );
                     }
                     "quit_app" => {
+                        if let Some(ctx) = app_h.try_state::<server::ServerCtx>() {
+                            ctx.ssh.end(true);
+                        }
                         app_h.exit(0);
                     }
                     _ => {}
@@ -277,8 +278,15 @@ fn main() {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => break,
                     };
-                    if matches!(ev, lingkong_core::state::HudEvent::GuardTriggered { .. }) {
+                    if matches!(
+                        ev,
+                        lingkong_core::state::HudEvent::GuardTriggered {
+                            mode: TakeoverMode::Blocked,
+                            ..
+                        }
+                    ) {
                         if let Some(ctx) = emitter_handle.try_state::<server::ServerCtx>() {
+                            ctx.ssh.end(false);
                             server::share::end(&ctx, "本机用户已中止共享");
                         }
                     }

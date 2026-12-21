@@ -103,7 +103,7 @@
     }
   }
 
-  function show() {
+  export function show() {
     if (locked || dialog.open) return;
     error = "";
     copied = false;

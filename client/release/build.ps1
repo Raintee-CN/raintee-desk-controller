@@ -30,7 +30,7 @@ $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location -LiteralPath $client
 try {
     $meta = & cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $meta.packages.Count -ne 4 -or @($meta.packages | Where-Object { $_.version -ne $version }).Count) {
+    if ($LASTEXITCODE -ne 0 -or $meta.packages.Count -ne 6 -or @($meta.packages | Where-Object { $_.version -ne $version }).Count) {
         throw 'The workspace and release versions differ.'
     }
     & pnpm.cmd install --frozen-lockfile
@@ -38,12 +38,22 @@ try {
     & pnpm.cmd run build
     if ($LASTEXITCODE) { throw 'Frontend build failed.' }
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$env:USERPROFILE=build-user", "--remap-path-prefix=$client=source") -join [char]31
-    & cargo build --release --workspace --locked --target $target
+    & cargo build --release --workspace --exclude lingkong-daemon --locked --target $target
     if ($LASTEXITCODE) { throw 'Release build failed.' }
     $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     if ((Get-Item -LiteralPath (Join-Path $root 'lingkong.exe')).VersionInfo.ProductVersion -ne $version) { throw 'Desktop version mismatch.' }
+    Push-Location -LiteralPath (Join-Path $client 'ssh')
+    try {
+        if ((& go env GOOS) -ne 'windows' -or (& go env GOARCH) -ne 'amd64') {
+            throw 'A Windows x64 Go toolchain is required.'
+        }
+        & go test -mod=readonly ./...
+        if ($LASTEXITCODE) { throw 'SSH transport tests failed.' }
+        & go build -mod=readonly -buildvcs=false -trimpath -ldflags '-s -w' -o (Join-Path $root 'lingkong-ssh.exe') .
+        if ($LASTEXITCODE) { throw 'SSH helper build failed.' }
+    } finally { Pop-Location }
     $resources = @{'windows/Restore-Previous.ps1' = 'Restore-Previous.ps1'}
-    foreach ($file in 'lingkong-mcp.exe','lingkong-cli.exe','WebView2Loader.dll') {
+    foreach ($file in 'lingkong-mcp.exe','lingkong-cli.exe','lingkong-ssh.exe','WebView2Loader.dll') {
         if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) { throw "Missing $file" }
         # Tauri's Windows GNU bundler includes the WebView2 loader itself.
         if ($file -ne 'WebView2Loader.dll') { $resources["../target/$target/release/$file"] = $file }

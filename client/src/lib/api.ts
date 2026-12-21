@@ -49,7 +49,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify(patch),
     }),
-  runDemo: () => authFetch("/api/demo", { method: "POST" }),
   readFrame: (framePath: string) =>
     authFetch(`/api/frame?path=${encodeURIComponent(framePath)}`),
   remoteInfo: () => authFetch("/api/remote/info"),

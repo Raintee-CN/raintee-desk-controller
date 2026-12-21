@@ -29,6 +29,39 @@ static TRACKER: OnceLock<Mutex<PhysicalTracker>> = OnceLock::new();
 const HOTKEY_KILL_SWITCH_ID: i32 = 0x4C4B;
 const LLMHF_INJECTED_MASK: u32 = 0x03; // LLMHF_INJECTED (0x1) | LLMHF_LOWER_IL_INJECTED (0x2)
 const LLKHF_INJECTED_MASK: u32 = 0x12; // LLKHF_INJECTED (0x10) | LLKHF_LOWER_IL_INJECTED (0x02)
+const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(420);
+
+/// Returns true only when mouse auto-yield should be evaluated.
+/// During remote sharing, physical mouse movement on the host must never auto-pause AI;
+/// the host stops a remote session explicitly by double-pressing Esc (or Ctrl+Alt+Esc).
+#[inline]
+fn should_check_mouse_yield(st: &LingKongState) -> bool {
+    st.mode_fast() == TakeoverMode::Controlling
+        && st.is_human_yield_fast()
+        && !st.is_remote_share_fast()
+        && !st.is_synthetic_busy()
+}
+
+/// Returns true when the keyboard guard should listen for double-Esc emergency stop.
+#[inline]
+fn should_listen_double_esc(st: &LingKongState) -> bool {
+    st.is_active_fast() || st.is_remote_share_fast()
+}
+
+fn handle_physical_esc_down(tr: &mut PhysicalTracker, now: Instant) -> bool {
+    if tr.esc_is_down {
+        return false;
+    }
+    tr.esc_is_down = true;
+    if let Some(prev) = tr.last_esc_press {
+        if now.duration_since(prev) <= DOUBLE_ESC_WINDOW {
+            tr.last_esc_press = None;
+            return true;
+        }
+    }
+    tr.last_esc_press = Some(now);
+    false
+}
 
 pub fn start_hardware_guard(state: Arc<LingKongState>) {
     let _ = GUARD_STATE.set(state);
@@ -113,10 +146,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                     });
                 }
 
-                if st.mode_fast() == TakeoverMode::Controlling
-                    && st.is_human_yield_fast()
-                    && !st.is_synthetic_busy()
-                {
+                if should_check_mouse_yield(st) {
                     let threshold = st.config.read().human_yield_threshold_px;
                     if now.duration_since(tr.window_start) > Duration::from_millis(550) {
                         tr.window_start = now;
@@ -160,7 +190,7 @@ unsafe extern "system" fn low_level_kb_proc(ncode: i32, wparam: WPARAM, lparam: 
             let Some(st) = GUARD_STATE.get() else {
                 return unsafe { CallNextHookEx(HHOOK::default(), ncode, wparam, lparam) };
             };
-            if !st.is_active_fast() {
+            if !should_listen_double_esc(st) {
                 return unsafe { CallNextHookEx(HHOOK::default(), ncode, wparam, lparam) };
             }
 
@@ -170,30 +200,75 @@ unsafe extern "system" fn low_level_kb_proc(ncode: i32, wparam: WPARAM, lparam: 
 
             if !is_injected && kb.vkCode == VK_ESCAPE.0 as u32 {
                 if let Some(tr_lock) = TRACKER.get() {
-                    let mut tr = tr_lock.lock();
-                    // Filter out auto-repeat while key is held down
-                    if tr.esc_is_down {
+                    let triggered = {
+                        let mut tr = tr_lock.lock();
+                        handle_physical_esc_down(&mut tr, Instant::now())
+                    };
+                    if triggered {
+                        let msg = if st.is_remote_share_fast() {
+                            "🚨 检测到本机连按两次 Esc 键，远程桌面连接已停止！"
+                        } else {
+                            "🚨 检测到连按两次 Esc 键，灵控接管已紧急中止！"
+                        };
+                        st.trigger_guard(TakeoverMode::Blocked, msg);
                         return unsafe { CallNextHookEx(HHOOK::default(), ncode, wparam, lparam) };
                     }
-                    tr.esc_is_down = true;
-                    let now = Instant::now();
-                    if let Some(prev) = tr.last_esc_press {
-                        if now.duration_since(prev) <= Duration::from_millis(420) {
-                            tr.last_esc_press = None;
-                            drop(tr);
-                            st.trigger_guard(
-                                TakeoverMode::Blocked,
-                                "🚨 检测到连按两次 Esc 键，灵控接管已紧急中止！",
-                            );
-                            return unsafe {
-                                CallNextHookEx(HHOOK::default(), ncode, wparam, lparam)
-                            };
-                        }
-                    }
-                    tr.last_esc_press = Some(now);
                 }
             }
         }
     }
     unsafe { CallNextHookEx(HHOOK::default(), ncode, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> LingKongState {
+        let dir = std::env::temp_dir().join(format!("lingkong-guard-test-{}", uuid::Uuid::new_v4()));
+        LingKongState::new(dir)
+    }
+
+    #[test]
+    fn mouse_yield_is_disabled_during_remote_share_but_active_locally() {
+        let st = test_state();
+        st.set_session_mode(true, TakeoverMode::Controlling, None, false);
+        assert!(st.is_human_yield_fast());
+        assert!(should_check_mouse_yield(&st));
+
+        st.set_remote_share_active(true);
+        assert!(!should_check_mouse_yield(&st));
+
+        st.set_remote_share_active(false);
+        assert!(should_check_mouse_yield(&st));
+    }
+
+    #[test]
+    fn double_esc_listens_during_remote_share_even_when_idle() {
+        let st = test_state();
+        assert!(!should_listen_double_esc(&st));
+
+        st.set_remote_share_active(true);
+        assert!(should_listen_double_esc(&st));
+
+        let mut tr = PhysicalTracker {
+            last_pos: None,
+            window_start: Instant::now(),
+            accum_dist: 0.0,
+            last_esc_press: None,
+            esc_is_down: false,
+            last_broadcast: Instant::now(),
+        };
+        let t0 = Instant::now();
+        // Single press does not trigger
+        assert!(!handle_physical_esc_down(&mut tr, t0));
+        // Auto-repeat while held does not trigger
+        assert!(!handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(50)));
+        // Key up + second press within 420ms triggers stop
+        tr.esc_is_down = false;
+        assert!(handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(200)));
+        // Third press starts a fresh window (does not re-trigger immediately)
+        tr.esc_is_down = false;
+        assert!(!handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(260)));
+    }
 }

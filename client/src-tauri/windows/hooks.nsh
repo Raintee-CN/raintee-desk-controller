@@ -1,16 +1,24 @@
-; LingKong Desktop, per-user installer. Only these four bundled files are
-; replaced. Settings, devices, recordings and authentication data are external.
+; Only replace application programs. Settings, SSH profiles, keys and
+; authentication data are external to the application directory.
 !include "LogicLib.nsh"
+!include "TextFunc.nsh"
 
 Var LkLock
 Var LkRestore
 Var LkOldVersion
+Var LkCoreCount
+Var LkHadSSH
 
-!macro LkPrograms Action
+!macro LkCorePrograms Action
   !insertmacro ${Action} "lingkong.exe"
   !insertmacro ${Action} "lingkong-mcp.exe"
   !insertmacro ${Action} "lingkong-cli.exe"
   !insertmacro ${Action} "WebView2Loader.dll"
+!macroend
+
+!macro LkPrograms Action
+  !insertmacro LkCorePrograms ${Action}
+  !insertmacro ${Action} "lingkong-ssh.exe"
 !macroend
 
 !macro LkUnlock
@@ -50,7 +58,9 @@ Var LkOldVersion
   StrCpy $1 60
   lk_wait:
     StrCpy $2 0
-    !insertmacro LkPrograms LkProbe
+    !insertmacro LkCorePrograms LkProbe
+    StrCpy $LkCoreCount $2
+    !insertmacro LkProbe "lingkong-ssh.exe"
     ; Tauri's next check would terminate any same-named app in passive mode.
     ; Defer instead if an instance is still exiting or running elsewhere.
     nsis_tauri_utils::FindProcessCurrentUser "${MAINBINARYNAME}.exe"
@@ -62,7 +72,7 @@ Var LkOldVersion
     IntOp $1 $1 - 1
     ${If} $1 <= 0
       !insertmacro LkUnlock
-      Abort "Close LingKong Desktop, MCP and CLI before trying again."
+      Abort "Close LingKong Desktop, MCP, CLI and SSH before trying again."
     ${EndIf}
     Sleep 250
     Goto lk_wait
@@ -96,23 +106,31 @@ Var LkOldVersion
 !macroend
 
 !macro LkCheckProgram File
-  IfFileExists "$INSTDIR\${File}" +2
-  Abort "Installation did not finish. Missing ${File}."
+  ClearErrors
+  FileOpen $0 "$INSTDIR\${File}" r
+  ${If} ${Errors}
+    Abort "Missing or unreadable program: ${File}."
+  ${EndIf}
+  FileSeek $0 0 END $3
+  FileClose $0
+  ${If} ${Errors}
+  ${OrIf} $3 <= 0
+    Abort "Empty or unreadable program: ${File}."
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro LkLockPrograms
   StrCpy $LkRestore 0
-  ${If} $2 == 4
-    CreateDirectory "$INSTDIR\previous"
-    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\previous") i.r0'
-    IntOp $0 $0 & 0x410
-    ${If} $0 != 16
-      Goto lk_backup_failed
+  ${If} $LkCoreCount == 4
+    ; Check the entire previous set BEFORE invalidating an existing backup.
+    ; Four files + an SSH helper is valid only for SSH-capable versions.
+    !insertmacro LkCorePrograms LkCheckProgram
+    StrCpy $LkHadSSH 0
+    ${If} $2 == 5
+      !insertmacro LkCheckProgram "lingkong-ssh.exe"
+      StrCpy $LkHadSSH 1
     ${EndIf}
-    Delete "$INSTDIR\previous\.complete"
-    IfFileExists "$INSTDIR\previous\.complete" lk_backup_failed
-    !insertmacro LkPrograms LkBackup
     StrCpy $LkOldVersion ""
     ${If} ${FileExists} "$INSTDIR\.lingkong-installed"
       ClearErrors
@@ -121,27 +139,62 @@ Var LkOldVersion
       FileRead $0 $LkOldVersion
       FileClose $0
       IfErrors lk_backup_failed
+      ${TrimNewLines} "$LkOldVersion" $3
+      ${If} $3 == ""
+        Goto lk_incomplete
+      ${ElseIf} $3 == "0.8.0"
+        ${If} $LkHadSSH != 0
+          Goto lk_incomplete
+        ${EndIf}
+      ${ElseIf} $LkHadSSH == 0
+        Goto lk_incomplete
+      ${EndIf}
     ${EndIf}
-    ; Publish the completion marker only after all four copies succeeded.
-    ; It contains the old managed version (empty for a portable install).
+    CreateDirectory "$INSTDIR\previous"
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\previous") i.r0'
+    IntOp $0 $0 & 0x410
+    ${If} $0 != 16
+      Goto lk_backup_failed
+    ${EndIf}
+    Delete "$INSTDIR\previous\.complete"
+    IfFileExists "$INSTDIR\previous\.complete" lk_backup_failed
+    !insertmacro LkCorePrograms LkBackup
+    ${If} $LkHadSSH == 1
+      !insertmacro LkBackup "lingkong-ssh.exe"
+    ${Else}
+      ; Never restore a stale helper after a downgrade and re-upgrade.
+      Delete "$INSTDIR\previous\lingkong-ssh.exe"
+      IfFileExists "$INSTDIR\previous\lingkong-ssh.exe" lk_backup_failed
+    ${EndIf}
+    ; The managed version identifies the expected file set. Preserve the
+    ; legacy empty marker for portable 4-file installs. Tag portable 5-file
+    ; sets explicitly so a missing helper cannot masquerade as a valid one.
     Delete "$INSTDIR\previous\.complete.tmp"
     IfFileExists "$INSTDIR\previous\.complete.tmp" lk_backup_failed
     ClearErrors
     FileOpen $0 "$INSTDIR\previous\.complete.tmp" w
     IfErrors lk_backup_failed
-    FileWrite $0 "$LkOldVersion"
+    ${If} $LkOldVersion == ""
+    ${AndIf} $LkHadSSH == 1
+      FileWrite $0 "portable-ssh"
+    ${Else}
+      FileWrite $0 "$LkOldVersion"
+    ${EndIf}
     FileClose $0
     IfErrors lk_backup_failed
     Rename "$INSTDIR\previous\.complete.tmp" "$INSTDIR\previous\.complete"
     IfErrors lk_backup_failed
     StrCpy $LkRestore 1
   ${ElseIf} $2 != 0
-    Abort "Incomplete LingKong installation. Restore the previous version first."
+    Goto lk_incomplete
   ${Else}
+    IfFileExists "$INSTDIR\.lingkong-installed" lk_incomplete
     ; A failed first install must not strand a partial set of executables.
     StrCpy $LkRestore 2
   ${EndIf}
   Goto lk_install
+  lk_incomplete:
+    Abort "Incomplete LingKong installation. Restore the previous version or use a new directory."
   lk_backup_failed:
     Abort "Could not save a complete backup. The installed version has not been changed."
   lk_install:
@@ -175,7 +228,15 @@ Var LkOldVersion
 Function .onInstFailed
   ${If} $LkRestore == 1
     StrCpy $1 1
-    !insertmacro LkPrograms LkRestoreProgram
+    !insertmacro LkCorePrograms LkRestoreProgram
+    ${If} $LkHadSSH == 1
+      !insertmacro LkRestoreProgram "lingkong-ssh.exe"
+    ${Else}
+      Delete "$INSTDIR\lingkong-ssh.exe"
+      ${If} ${FileExists} "$INSTDIR\lingkong-ssh.exe"
+        StrCpy $1 0
+      ${EndIf}
+    ${EndIf}
     Delete "$INSTDIR\.lingkong-installed"
     ${If} $1 == 1
     ${AndIf} $LkOldVersion != ""
