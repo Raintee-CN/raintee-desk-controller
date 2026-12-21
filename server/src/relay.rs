@@ -26,7 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -75,21 +75,39 @@ impl Drop for Pending {
 }
 
 impl Relay {
-    fn register(&self, id: &str, agent: Arc<Agent>) {
-        let previous = self.0.agents.lock().insert(id.to_owned(), agent);
-        if let Some(old) = previous {
+    fn register(&self, id: &str, agent: Arc<Agent>) -> (bool, usize) {
+        let mut agents = self.0.agents.lock();
+        let previous = agents.insert(id.to_owned(), agent);
+        let online = agents.len();
+        drop(agents);
+        let replaced = if let Some(old) = previous {
             old.disconnect();
-        }
+            true
+        } else {
+            false
+        };
+        (replaced, online)
     }
 
-    fn remove(&self, id: &str, agent: &Arc<Agent>) {
+    fn remove(&self, id: &str, agent: &Arc<Agent>) -> usize {
         let mut agents = self.0.agents.lock();
         // An old reader may finish after the replacement is already online.
         if agents.get(id).is_some_and(|a| Arc::ptr_eq(a, agent)) {
             agents.remove(id);
         }
+        let online = agents.len();
         drop(agents);
         agent.disconnect();
+        online
+    }
+
+    pub fn summary(&self) -> (usize, u64, u64, u64) {
+        (
+            self.0.agents.lock().len(),
+            self.0.requests.load(Relaxed),
+            self.0.replies.load(Relaxed),
+            self.0.timeouts.load(Relaxed),
+        )
     }
 
     pub fn shutdown(&self) {
@@ -139,19 +157,23 @@ struct Register {
 
 async fn upgrade(
     State(relay): State<Relay>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(q): Query<Register>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let id = q.device_id.trim().to_owned();
     if id.is_empty() || id.chars().count() > 64 {
+        crate::log_warn!("agent_reject", "peer={} reason=invalid_device_id", peer.ip());
         return (StatusCode::BAD_REQUEST, "Missing or invalid device_id").into_response();
     }
+    let proto = q.proto.unwrap_or(1);
     ws.max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| session(relay, id, q.proto.unwrap_or(1) >= 2, socket))
+        .on_upgrade(move |socket| session(relay, id, peer, proto >= 2, socket))
 }
 
-async fn session(relay: Relay, id: String, binary: bool, socket: WebSocket) {
+async fn session(relay: Relay, id: String, peer: SocketAddr, binary: bool, socket: WebSocket) {
+    let started = Instant::now();
     let (outgoing, mut queue) = mpsc::channel(QUEUE);
     let (stop, mut stopped) = watch::channel(false);
     let agent = Arc::new(Agent {
@@ -160,7 +182,17 @@ async fn session(relay: Relay, id: String, binary: bool, socket: WebSocket) {
         stop,
         pending: Mutex::default(),
     });
-    relay.register(&id, agent.clone());
+    let (replaced, online) = relay.register(&id, agent.clone());
+    let safe_id = crate::log::sanitize(&id);
+    crate::log_info!(
+        "agent_online",
+        "device={} peer={} proto={} replaced={} online={}",
+        safe_id,
+        peer.ip(),
+        if binary { "v2" } else { "v1" },
+        replaced,
+        online
+    );
     let (mut sink, mut stream) = socket.split();
 
     let writer = async {
@@ -222,12 +254,21 @@ async fn session(relay: Relay, id: String, binary: bool, socket: WebSocket) {
             }
         }
     };
-    tokio::select! {
-        _=stopped.changed()=>{},
-        _=reader=>{},
-        _=writer=>{},
-    }
-    relay.remove(&id, &agent);
+    let reason = tokio::select! {
+        _=stopped.changed()=>"replaced_or_shutdown",
+        _=reader=>"closed_or_timeout",
+        _=writer=>"write_failed",
+    };
+    let online = relay.remove(&id, &agent);
+    crate::log_info!(
+        "agent_offline",
+        "device={} peer={} reason={} duration_s={} online={}",
+        safe_id,
+        peer.ip(),
+        reason,
+        started.elapsed().as_secs(),
+        online
+    );
 }
 
 fn error(status: StatusCode, msg: &str) -> Response {
@@ -282,15 +323,30 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(agent) = s.agents.lock().get(params["device_id"].trim()).cloned() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "目标设备当前未连接到中继");
-    };
+    let started = Instant::now();
+    let device_id = params["device_id"].trim();
+    let safe_dev = crate::log::sanitize(device_id);
     let tail = uri
         .path()
         .splitn(4, '/')
         .nth(3)
         .unwrap_or("")
         .trim_start_matches('/');
+    let safe_path = crate::log::sanitize(&format!("/{tail}"));
+    let req_bytes = body.len();
+
+    let Some(agent) = s.agents.lock().get(device_id).cloned() else {
+        crate::log_warn!(
+            "relay_http",
+            "device={} peer={} method={} path={} status=503 ms={} reason=device_offline",
+            safe_dev,
+            peer.ip(),
+            method.as_str(),
+            safe_path,
+            started.elapsed().as_millis()
+        );
+        return error(StatusCode::SERVICE_UNAVAILABLE, "目标设备当前未连接到中继");
+    };
     let mut path = format!("/{tail}");
     if let Some(query) = uri.query() {
         path.push('?');
@@ -308,9 +364,27 @@ async fn proxy(
     {
         let mut calls = agent.pending.lock();
         if *agent.stop.borrow() {
+            crate::log_warn!(
+                "relay_http",
+                "device={} peer={} method={} path={} status=502 ms={} reason=tunnel_closed",
+                safe_dev,
+                peer.ip(),
+                method.as_str(),
+                safe_path,
+                started.elapsed().as_millis()
+            );
             return error(StatusCode::BAD_GATEWAY, "中继隧道已断开");
         }
         if calls.len() >= QUEUE {
+            crate::log_warn!(
+                "relay_http",
+                "device={} peer={} method={} path={} status=503 ms={} reason=queue_full",
+                safe_dev,
+                peer.ip(),
+                method.as_str(),
+                safe_path,
+                started.elapsed().as_millis()
+            );
             return error(StatusCode::SERVICE_UNAVAILABLE, "目标设备繁忙");
         }
         calls.insert(id.clone(), tx);
@@ -321,7 +395,7 @@ async fn proxy(
     };
     let meta = json!({"type":"http_request","req_id":id,"method":method.as_str(),"path":path,"headers":forwarded});
     s.requests.fetch_add(1, Relaxed);
-    s.rx_bytes.fetch_add(body.len() as u64, Relaxed);
+    s.rx_bytes.fetch_add(req_bytes as u64, Relaxed);
     let binary = agent.binary;
     let exchange = async {
         let frame = if body.len() >= COMPRESS_MIN_BYTES {
@@ -336,14 +410,35 @@ async fn proxy(
     };
     let (reply, data) = match tokio::time::timeout(WAIT, exchange).await {
         Ok(Some(pair)) => pair,
-        Ok(None) => return error(StatusCode::BAD_GATEWAY, "中继隧道中断"),
+        Ok(None) => {
+            crate::log_warn!(
+                "relay_http",
+                "device={} peer={} method={} path={} status=502 ms={} reason=tunnel_broken",
+                safe_dev,
+                peer.ip(),
+                method.as_str(),
+                safe_path,
+                started.elapsed().as_millis()
+            );
+            return error(StatusCode::BAD_GATEWAY, "中继隧道中断");
+        }
         Err(_) => {
             s.timeouts.fetch_add(1, Relaxed);
+            crate::log_warn!(
+                "relay_http",
+                "device={} peer={} method={} path={} status=504 ms={} reason=timeout",
+                safe_dev,
+                peer.ip(),
+                method.as_str(),
+                safe_path,
+                started.elapsed().as_millis()
+            );
             return error(StatusCode::GATEWAY_TIMEOUT, "中继转发超时，目标设备无响应");
         }
     };
     s.replies.fetch_add(1, Relaxed);
-    s.tx_bytes.fetch_add(data.len() as u64, Relaxed);
+    let resp_bytes = data.len();
+    s.tx_bytes.fetch_add(resp_bytes as u64, Relaxed);
     let status = reply["status"].as_u64().unwrap_or(200);
     let Some(status) = u16::try_from(status)
         .ok()
@@ -364,6 +459,19 @@ async fn proxy(
     } else {
         (data, false)
     };
+    crate::log_info!(
+        "relay_http",
+        "device={} peer={} method={} path={} status={} ms={} req_bytes={} resp_bytes={} gzip={}",
+        safe_dev,
+        peer.ip(),
+        method.as_str(),
+        safe_path,
+        status.as_u16(),
+        started.elapsed().as_millis(),
+        req_bytes,
+        resp_bytes,
+        compressed
+    );
     let mut result = (status, bytes).into_response();
     let out = result.headers_mut();
     out.insert(header::CONTENT_TYPE, mime);

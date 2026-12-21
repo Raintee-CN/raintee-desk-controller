@@ -21,7 +21,7 @@ cargo build --release --locked --manifest-path server/Cargo.toml
 ./server/target/release/lingkong-relay
 ~~~
 
-默认监听 `127.0.0.1:8080`。使用环境变量 `LINGKONG_RELAY_HOST` 和 `LINGKONG_RELAY_PORT` 覆盖监听地址与端口。端口 `0` 让系统分配临时端口，供独立测试使用。运行时只需目标平台的二进制程序。实际监听配置和服务凭据留在部署机器上。
+默认监听 `127.0.0.1:8080`。使用环境变量 `LINGKONG_RELAY_HOST` 和 `LINGKONG_RELAY_PORT` 覆盖监听地址与端口。端口 `0` 让系统分配临时端口，供独立测试使用。使用 `LINGKONG_RELAY_LOG`（`error` / `warn` / `info` / `debug`，默认 `info`）控制结构化日志级别；设置 `LINGKONG_RELAY_LOG_DIR` 后会同时写入按 10 MiB 滚动轮转（最多保留 5 份归档）的 `lingkong-relay.log`，所有日志严格过滤凭据、Token、通道标识、Query 与请求正文。运行时只需目标平台的二进制程序。实际监听配置和服务凭据留在部署机器上。
 
 Linux x86-64 可构建静态 musl 版本。
 
