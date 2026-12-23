@@ -606,6 +606,7 @@ async fn report_focus(client: &Client, local_token: &str, event: Value) {
 const VIEW_REQUIRED: &str = "无法获得远程桌面会话，请检查本机灵控版本、配对凭据和被控端信任状态。";
 const PAUSED: &str =
     "AI 输入已暂停。请停止操作，勿自动重试或自行恢复。等待用户交还控制权后，先重新截图再继续任务。";
+const SUSPENDED: &str = "被控端已挂起后台自动连接（可能由之前的停止、暂停超时或本机双击 Esc 触发）。请在主控端点击该设备的「观屏」并由被控端点击「允许 AI 控制」，或重启被控端灵控以恢复。";
 
 #[derive(Deserialize)]
 struct ViewGrant {
@@ -638,6 +639,9 @@ async fn approved_session(
     }
     let v3 = data["v3"] == true;
     let grant = serde_json::from_value::<ViewGrant>(data).context(VIEW_REQUIRED)?;
+    if grant.error.as_deref() == Some("被控端已暂停自动连接，请等待用户恢复") {
+        anyhow::bail!(SUSPENDED);
+    }
     anyhow::ensure!(!grant.error.as_deref().is_some_and(is_paused), PAUSED);
     anyhow::ensure!(status.is_success(), VIEW_REQUIRED);
     if !grant.ok {
@@ -739,13 +743,27 @@ async fn desktop_call(client: &Client, mut req: Value, tool: &str) -> Result<Val
         .context("无效的 MCP 请求")?
         .remove("lingkong_session");
     let post = if let Some(d) = remote {
-        let finish = tool == "cua_session_control"
-            && req
-                .pointer("/params/arguments/action")
-                .and_then(Value::as_str)
-                == Some("stop");
-        let Some((grant, v3)) = approved_session(client, &local_token, d, explicit, finish).await?
-        else {
+        let action = req
+            .pointer("/params/arguments/action")
+            .and_then(Value::as_str);
+        let finish = tool == "cua_session_control" && action == Some("stop");
+        let is_status = tool == "cua_session_control" && action == Some("status");
+        let session_res = approved_session(client, &local_token, d, explicit, finish).await;
+        let Some((grant, v3)) = (match session_res {
+            Ok(v) => v,
+            Err(err) if is_status => {
+                let text = format!("远程设备 {} 当前不可直接操控：{}", d.id, err);
+                return Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "isError": false,
+                        "content": [{ "type": "text", "text": text }]
+                    }
+                }));
+            }
+            Err(err) => return Err(err),
+        }) else {
             return Ok(
                 json!({"jsonrpc":"2.0","id":req["id"],"result":{"isError":false,"content":[{"type":"text","text":"后台桌面会话已结束。"}]}}),
             );

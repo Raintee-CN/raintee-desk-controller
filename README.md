@@ -8,7 +8,7 @@ LingKong 是一款面向 AI 助手的桌面远控程序。它通过模型上下�
 
 **[下载 Windows x64 安装版](https://github.com/Raintee-CN/raintee-desk-controller/releases/latest)**　·　[查看当前源码的更新说明](client/release/notes.md)
 
-## Windows 工作台 · v0.17.4
+## Windows 工作台 · v0.17.5
 
 | 工作区 | 常用操作 |
 | --- | --- |
@@ -168,7 +168,7 @@ v0.14.0 起，Windows Desktop 在没有本机配置文件时会显示「设置�
 
 ### 通过 MCP 在后台操作
 
-两台 Windows 电脑都安装 v0.17.4 或更高版本后，在被控端指定一次可信主控，步骤见下节。已信任的设备升级后沿用原配置。
+两台 Windows 电脑都安装 v0.17.5 或更高版本后，在被控端指定一次可信主控，步骤见下节。已信任的设备升级后沿用原配置。
 
 1. 把主控机的 `lingkong-mcp.exe` 接入 AI 助手。给助手提供目标设备的识别码和当前验证码，让它调用 `cua_device_manage` 的 `connect` 操作。已有有效配对时可以直接使用已有设备。
 2. 调用 `cua_screenshot` 查看目标，再按需点击或输入。主控程序未运行时，MCP 会在托盘启动它。后台按需获取截图，不持续推送预览视频，也不会把主窗口切到前台。
@@ -211,7 +211,7 @@ v0.17.1 支持在被控端指定一台可信主控。主控机进入「桌面远
 
 ## MCP 工具
 
-`lingkong-mcp.exe` 与 v0.17.4 Desktop 配套时提供 10 个工具。旧版 Desktop 不会显示 SSH 工具。除设备管理和 SSH 外，其他工具可以通过 `device` 指定目标设备。省略时使用当前目标，传入 `local` 表示本机。
+`lingkong-mcp.exe` 与 v0.17.5 Desktop 配套时提供 10 个工具。旧版 Desktop 不会显示 SSH 工具。除设备管理和 SSH 外，其他工具可以通过 `device` 指定目标设备。省略时使用当前目标，传入 `local` 表示本机。
 
 | 工具 | 用途 |
 | --- | --- |

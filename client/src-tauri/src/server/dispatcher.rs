@@ -100,6 +100,12 @@ pub async fn execute_tool(
                 return ToolDispatchResponse::err("本机已中止操作，请重新确认共享");
             }
             if name == "cua_session_control" && matches!(action, "stop" | "pause") {
+                if session.background && action == "pause" {
+                    return ToolDispatchResponse::success(
+                        "后台远控模式下无需调用 pause，会话仍保持就绪；如需结束本次远控请调用 action='stop' 释放后台会话。",
+                        json!({"mode":"watching","background":true}),
+                    );
+                }
                 session.needs_screenshot = true;
                 session.transition(super::share::Phase::Paused, "AI 已停止操作，等待主控端恢复");
                 super::share::reset_ai(ctx);

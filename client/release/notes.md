@@ -1,6 +1,6 @@
-## 灵控 v0.17.4 · 远程防误触与双击 Esc 停止
+## 灵控 v0.17.5 · 修复后台远控 AI 暂停自锁与状态诊断
 
-- 远程被控期间强制关闭物理鼠标移动自动礼让，在被控电脑上切窗口、重连 VPN 或轻碰鼠标不再意外暂停或断开远控。
-- 远程被控期间改为由被控端本机物理键盘快速连按两次 `Esc`（或 `Ctrl + Alt + Esc`）主动停止连接；远端注入的 `Esc` 不会误断。
-- 本机 AI 接管仍保留「大幅移动鼠标时自动暂停 AI」设置开关，与远程被控互不干扰。
-- Windows 安装包 **LingKong-v0.17.4-windows-x64-setup.exe** 包含 Desktop、MCP、CLI 与 SSH 辅助程序，保留原有配置。
+- 修复远程后台 MCP 会话中 AI 调用 `cua_session_control(action="pause")` 会把自己锁进 `Paused` 并在 60 秒后触发 `suspended` 的自锁问题；后台模式改为提示使用 `stop` 释放会话，不再锁死。
+- 区分「人工暂停 / 接管」与「被控端已挂起后台自动连接 (`suspended`)」的报错提示，直接给出精确解锁指引（主控端点击「观屏」并由被控端允许，或重启被控端）。
+- 允许 `cua_session_control(action="status")` 在远程暂停或挂起状态下正常返回诊断信息，不再被硬拦截。
+- Windows 安装包 **LingKong-v0.17.5-windows-x64-setup.exe** 包含 Desktop、MCP、CLI 与 SSH 辅助程序，保留原有配置。

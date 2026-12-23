@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-cli"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-core"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-daemon"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-mcp"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "lingkong-session"
-version = "0.17.4"
+version = "0.17.5"
 dependencies = [
  "base64 0.22.1",
  "parking_lot",
