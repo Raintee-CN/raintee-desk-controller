@@ -180,8 +180,7 @@ struct GlobalOpts {
     json_out: bool,
 }
 
-const VIEW_REQUIRED: &str =
-    "请先在灵控 Desktop 打开该设备的观屏，等画面就绪后再执行远程命令。";
+const VIEW_REQUIRED: &str = "请先在灵控 Desktop 打开该设备的观屏，等画面就绪后再执行远程命令。";
 
 fn saved_target<'a>(
     roster: &'a DeviceRoster,

@@ -163,7 +163,11 @@ async fn upgrade(
 ) -> Response {
     let id = q.device_id.trim().to_owned();
     if id.is_empty() || id.chars().count() > 64 {
-        crate::log_warn!("agent_reject", "peer={} reason=invalid_device_id", peer.ip());
+        crate::log_warn!(
+            "agent_reject",
+            "peer={} reason=invalid_device_id",
+            peer.ip()
+        );
         return (StatusCode::BAD_REQUEST, "Missing or invalid device_id").into_response();
     }
     let proto = q.proto.unwrap_or(1);

@@ -174,11 +174,7 @@ pub fn sanitize(raw: &str) -> String {
             out.push(ch);
         }
     }
-    if out.is_empty() {
-        "-".to_owned()
-    } else {
-        out
-    }
+    if out.is_empty() { "-".to_owned() } else { out }
 }
 
 /// Format current UTC time as `YYYY-MM-DDTHH:MM:SS.mmmZ` without extra dependencies.
@@ -238,7 +234,10 @@ mod tests {
 
     #[test]
     fn sanitize_blocks_log_injection() {
-        assert_eq!(sanitize("LK-123-456\nINFO fake=1"), "LK-123-456_INFO_fake=1");
+        assert_eq!(
+            sanitize("LK-123-456\nINFO fake=1"),
+            "LK-123-456_INFO_fake=1"
+        );
         assert_eq!(sanitize(""), "-");
     }
 

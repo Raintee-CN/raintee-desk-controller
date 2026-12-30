@@ -225,7 +225,8 @@ mod tests {
     use super::*;
 
     fn test_state() -> LingKongState {
-        let dir = std::env::temp_dir().join(format!("lingkong-guard-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("lingkong-guard-test-{}", uuid::Uuid::new_v4()));
         LingKongState::new(dir)
     }
 
@@ -263,12 +264,21 @@ mod tests {
         // Single press does not trigger
         assert!(!handle_physical_esc_down(&mut tr, t0));
         // Auto-repeat while held does not trigger
-        assert!(!handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(50)));
+        assert!(!handle_physical_esc_down(
+            &mut tr,
+            t0 + Duration::from_millis(50)
+        ));
         // Key up + second press within 420ms triggers stop
         tr.esc_is_down = false;
-        assert!(handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(200)));
+        assert!(handle_physical_esc_down(
+            &mut tr,
+            t0 + Duration::from_millis(200)
+        ));
         // Third press starts a fresh window (does not re-trigger immediately)
         tr.esc_is_down = false;
-        assert!(!handle_physical_esc_down(&mut tr, t0 + Duration::from_millis(260)));
+        assert!(!handle_physical_esc_down(
+            &mut tr,
+            t0 + Duration::from_millis(260)
+        ));
     }
 }

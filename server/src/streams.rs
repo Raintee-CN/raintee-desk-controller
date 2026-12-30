@@ -104,7 +104,12 @@ async fn rendezvous(relay: Relay, key: Key, host: bool, socket: WebSocket) {
             return;
         }
         if slots.len() >= 2048 {
-            crate::log_warn!("v3_reject", "device={} lane={} reason=slots_full", safe_dev, lane_name);
+            crate::log_warn!(
+                "v3_reject",
+                "device={} lane={} reason=slots_full",
+                safe_dev,
+                lane_name
+            );
             return;
         }
         slots.insert(key.clone(), Slot::Waiting { host, tx });

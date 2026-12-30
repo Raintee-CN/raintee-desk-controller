@@ -2,13 +2,13 @@ pub mod dispatcher;
 mod focus;
 mod installation;
 pub use installation::InstallGuard;
+mod controller;
 pub mod mcp_schema;
 pub mod relay_setup;
 pub mod share;
 mod sharing_api;
-mod controller;
-mod v3;
 pub mod ssh;
+mod v3;
 mod viewer;
 
 use axum::{
@@ -73,7 +73,7 @@ impl ServerCtx {
 #[derive(Debug, Clone)]
 pub struct CallerContext {
     pub is_remote: bool,
-    pub via_relay:bool,
+    pub via_relay: bool,
     pub caller_label: String,
 }
 
@@ -81,7 +81,7 @@ impl Default for CallerContext {
     fn default() -> Self {
         Self {
             is_remote: false,
-            via_relay:false,
+            via_relay: false,
             caller_label: "本机".into(),
         }
     }
@@ -122,7 +122,7 @@ async fn require_bearer_auth(
     if is_loopback && auth_header.as_deref() == Some(expected_local.as_str()) {
         req.extensions_mut().insert(CallerContext {
             is_remote: false,
-            via_relay:false,
+            via_relay: false,
             caller_label: "本机".into(),
         });
         return next.run(req).await;
@@ -262,11 +262,17 @@ async fn api_update_config(
             .into_response();
     }
     if let Some(code) = &patch.trusted_controller {
-        if !code.is_empty() && controller::parse(code).is_none_or(|(id,_)| id==ctx.state.config.read().device_id) {
-            return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"error":"请填写另一台主控机的完整信任码"}))).into_response();
+        if !code.is_empty()
+            && controller::parse(code).is_none_or(|(id, _)| id == ctx.state.config.read().device_id)
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"ok":false,"error":"请填写另一台主控机的完整信任码"})),
+            )
+                .into_response();
         }
     }
-    let changed_controller=patch.trusted_controller.is_some();
+    let changed_controller = patch.trusted_controller.is_some();
     if patch.remote_access_enabled == Some(false)
         || patch.relay_enabled == Some(false)
         || patch.relay_url.is_some()
@@ -340,8 +346,10 @@ async fn api_update_config(
 
     if changed_controller {
         ctx.host.approval.clear();
-        share::end(&ctx,"免确认主控已变更");
-        ctx.host.suspended.store(false, std::sync::atomic::Ordering::Release);
+        share::end(&ctx, "免确认主控已变更");
+        ctx.host
+            .suspended
+            .store(false, std::sync::atomic::Ordering::Release);
     }
     if let Some(excl) = patch.exclude_hud_from_capture {
         if let Some(overlay_win) = ctx.app.get_webview_window("overlay") {
@@ -864,8 +872,8 @@ pub fn spawn_http_daemon(
 
         let router = Router::new()
             .route("/api/ping", get(api_ping))
-            .route("/api/v3/probe",get(v3::probe))
-            .route("/api/v3/ws/{lane}",get(v3::direct))
+            .route("/api/v3/probe", get(v3::probe))
+            .route("/api/v3/ws/{lane}", get(v3::direct))
             .merge(protected)
             .layer(cors)
             .with_state(ctx);

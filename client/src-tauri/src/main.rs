@@ -185,8 +185,8 @@ fn main() {
             if let (Ok(Some(m)), Ok(size)) = (notice.primary_monitor(), notice.outer_size()) {
                 let area = m.work_area();
                 let inset = (16.0 * m.scale_factor()).round() as i32;
-                let x = area.position.x
-                    + (area.size.width as i32 - size.width as i32 - inset).max(0);
+                let x =
+                    area.position.x + (area.size.width as i32 - size.width as i32 - inset).max(0);
                 let y = area.position.y + inset;
                 let _ = notice.set_position(tauri::PhysicalPosition::new(x, y));
             }

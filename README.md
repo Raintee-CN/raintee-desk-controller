@@ -42,7 +42,7 @@ LingKong 是一款面向 AI 助手的桌面远控程序。它通过模型上下�
 可在 Linux 或 Termux 中执行以下命令。假定已将压缩包和校验文件放到当前目录，按实际下载的版本替换第一行文件名，Linux x64 请把平台改为 `linux-x64`。
 
 ~~~sh
-pkg=lingkong-web-v0.16.0-termux-arm64.tar.gz
+pkg=lingkong-web-v0.17.5-termux-arm64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   mkdir -p "$HOME/lingkong" &&
   tar -xzf "$pkg" -C "$HOME/lingkong" &&
@@ -228,7 +228,7 @@ v0.17.1 支持在被控端指定一台可信主控。主控机进入「桌面远
 
 ## Rust 桌面中继
 
-LingKong Relay v1.1.0 使用 Rust、Tokio 和 Axum，兼容 v0.16.0 桌面客户端和既有 v1、v2 隧道。服务端与桌面端共用 [二进制编解码库](shared/lingkong-protocol/)，编译时请保留仓库的相对目录。设备在线表和等待中的请求只保存在内存中。
+LingKong Relay v1.1.1 使用 Rust、Tokio 和 Axum，兼容 v0.16.0 桌面客户端和既有 v1、v2 隧道。服务端与桌面端共用 [二进制编解码库](shared/lingkong-protocol/)，编译时请保留仓库的相对目录。设备在线表和等待中的请求只保存在内存中。
 
 在仓库根目录运行 `cargo run --locked --release --manifest-path server/Cargo.toml`。默认监听 `127.0.0.1:8080`。可用 `GET /health` 检查版本、协议和在线数。独立部署、升级回滚和兼容性测试见 [中继服务说明](server/README.md)。
 
@@ -244,7 +244,7 @@ pnpm install --frozen-lockfile
 python3 release/build-web.py
 ~~~
 
-Windows 可使用 `python` 代替 `python3`。脚本会构建并内嵌 Web 页面，在 `target/portable/v0.16.0/` 生成压缩包和 SHA256 校验文件。需要手动构建时，先执行 `pnpm run build:web`，再执行 `cargo build --release --locked -p lingkong-daemon -p lingkong-mcp -p lingkong-cli` 并将同平台的 `lingkong-ssh` 辅助程序放在同一目录。使用 `python3 release/test-web.py target/release` 验证本机临时 SSH 服务、MCP、CLI 和授权切换。安装 Python Playwright 和对应浏览器后，可追加 `--browser` 测试 Web 界面，或用 `python3 release/test-display.py target/release/lingkongd` 测试模拟桌面。Windows 上使用 Edge 并为程序路径添加 `.exe`。测试不访问真实桌面、私钥或用户配置。
+Windows 可使用 `python` 代替 `python3`。脚本会构建并内嵌 Web 页面，在 `target/portable/v0.17.5/` 生成压缩包和 SHA256 校验文件。需要手动构建时，先执行 `pnpm run build:web`，再执行 `cargo build --release --locked -p lingkong-daemon -p lingkong-mcp -p lingkong-cli` 并将同平台的 `lingkong-ssh` 辅助程序放在同一目录。使用 `python3 release/test-web.py target/release` 验证本机临时 SSH 服务、MCP、CLI 和授权切换。安装 Python Playwright 和对应浏览器后，可追加 `--browser` 测试 Web 界面，或用 `python3 release/test-display.py target/release/lingkongd` 测试模拟桌面。Windows 上使用 Edge 并为程序路径添加 `.exe`。测试不访问真实桌面、私钥或用户配置。
 
 ### Windows Desktop
 
