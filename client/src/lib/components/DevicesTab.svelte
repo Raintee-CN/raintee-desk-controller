@@ -184,10 +184,8 @@
       return;
     }
     if (addRes.roster) roster = addRes.roster;
-    const newId = addRes.device_id as string;
-    statusMsg = "配对成功，已切换 AI 目标，正在连接画面。";
+    statusMsg = "配对成功，已设为 AI 目标（如需实时看屏请点击「观屏」）。";
     remoteCodeInput = remotePinInput = remoteNameInput = "";
-    onPreview(newId, true);
     setTimeout(() => (statusMsg = null), 3500);
   }
 
@@ -198,8 +196,7 @@
     if (res.ok && res.roster) {
       roster = res.roster;
       pairInput = "";
-      onPreview(res.device_id, true);
-      statusMsg = "已通过配对串导入并切换设备！";
+      statusMsg = "已通过配对串导入并设为 AI 目标（如需实时看屏请点击「观屏」）。";
     } else {
       statusMsg = `导入失败：${res.error || "格式错误"}`;
     }
@@ -210,7 +207,7 @@
     const res = await api.manageDevices({ action: "use", device_id: deviceId });
     if (res.ok && res.roster) {
       roster = res.roster;
-      onPreview(deviceId, true);
+      if (deviceId === "local") onPreview("local", false);
     }
   }
 

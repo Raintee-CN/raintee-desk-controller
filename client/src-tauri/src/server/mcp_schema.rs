@@ -29,8 +29,8 @@ pub fn mcp_tools_schema() -> Value {
                 "properties": {
                     "monitor": { "type": "integer", "default": 0, "description": "显示器索引（0 为主显示器）" },
                     "format": { "type": "string", "enum": ["jpeg", "webp", "png"], "default": "jpeg", "description": "编码格式：默认高压缩 jpeg（省 5-10 倍带宽），需要无损时选 webp 或 png" },
-                    "max_width": { "type": "integer", "default": 1280, "description": "输出图像最大宽度像素（默认 1280，兼顾清晰度与公网低带宽）" },
-                    "quality": { "type": "integer", "default": 75, "description": "JPEG 压缩质量（30-95，默认本机 75 / 远程自适应 70）" },
+                    "max_width": { "type": "integer", "default": 1280, "description": "输出图像最大宽度像素（默认 1280；AI 可自由指定分辨率：如 800-1024 极省流，或 1920/2560/3840 获取更高清晰度）" },
+                    "quality": { "type": "integer", "default": 75, "description": "JPEG 压缩质量（30-95，默认本机 75 / 远程自适应 70；AI 可按需调整）" },
                     "draw_cursor": { "type": "boolean", "default": true, "description": "是否在截图上绘制 AI 特殊样式光标与坐标" },
                     "overlay": {
                         "type": "string",

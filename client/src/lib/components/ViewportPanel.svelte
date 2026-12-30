@@ -61,7 +61,7 @@
   <footer class="line between">
     <p class="note clip" role="status" class:alert={!!error}>
       {error || (snapshot.active ? snapshot.status_text : !available ? "正在连接本机服务…" :
-        image ? "当前为静态截图，点击重新截图可刷新。" : follow ? "AI 切换到远程设备时自动跟随。" : "已关闭自动跟随。")}
+        image ? "当前为静态截图，点击重新截图可刷新。" : follow ? "已开启跟随 AI，切换到远程设备时自动拉取实时画面。" : "默认关闭实时观屏以节省流量；需看屏时点击设备「观屏」或开启「跟随 AI」。")}
     </p>
     <button role="switch" aria-checked={follow} class="btn flat" onclick={onFollow}>跟随 AI <i></i></button>
   </footer>

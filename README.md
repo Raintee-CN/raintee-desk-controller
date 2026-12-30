@@ -8,7 +8,7 @@ LingKong 是一款面向 AI 助手的桌面远控程序。它通过模型上下�
 
 **[下载 Windows x64 安装版](https://github.com/Raintee-CN/raintee-desk-controller/releases/latest)**　·　[查看当前源码的更新说明](client/release/notes.md)
 
-## Windows 工作台 · v0.17.5
+## Windows 工作台 · v0.17.6
 
 | 工作区 | 常用操作 |
 | --- | --- |
@@ -42,7 +42,7 @@ LingKong 是一款面向 AI 助手的桌面远控程序。它通过模型上下�
 可在 Linux 或 Termux 中执行以下命令。假定已将压缩包和校验文件放到当前目录，按实际下载的版本替换第一行文件名，Linux x64 请把平台改为 `linux-x64`。
 
 ~~~sh
-pkg=lingkong-web-v0.17.5-termux-arm64.tar.gz
+pkg=lingkong-web-v0.17.6-termux-arm64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   mkdir -p "$HOME/lingkong" &&
   tar -xzf "$pkg" -C "$HOME/lingkong" &&
@@ -168,7 +168,7 @@ v0.14.0 起，Windows Desktop 在没有本机配置文件时会显示「设置�
 
 ### 通过 MCP 在后台操作
 
-两台 Windows 电脑都安装 v0.17.5 或更高版本后，在被控端指定一次可信主控，步骤见下节。已信任的设备升级后沿用原配置。
+两台 Windows 电脑都安装 v0.17.6 或更高版本后，在被控端指定一次可信主控，步骤见下节。已信任的设备升级后沿用原配置。
 
 1. 把主控机的 `lingkong-mcp.exe` 接入 AI 助手。给助手提供目标设备的识别码和当前验证码，让它调用 `cua_device_manage` 的 `connect` 操作。已有有效配对时可以直接使用已有设备。
 2. 调用 `cua_screenshot` 查看目标，再按需点击或输入。主控程序未运行时，MCP 会在托盘启动它。后台按需获取截图，不持续推送预览视频，也不会把主窗口切到前台。
@@ -211,7 +211,7 @@ v0.17.1 支持在被控端指定一台可信主控。主控机进入「桌面远
 
 ## MCP 工具
 
-`lingkong-mcp.exe` 与 v0.17.5 Desktop 配套时提供 10 个工具。旧版 Desktop 不会显示 SSH 工具。除设备管理和 SSH 外，其他工具可以通过 `device` 指定目标设备。省略时使用当前目标，传入 `local` 表示本机。
+`lingkong-mcp.exe` 与 v0.17.6 Desktop 配套时提供 10 个工具。旧版 Desktop 不会显示 SSH 工具。除设备管理和 SSH 外，其他工具可以通过 `device` 指定目标设备。省略时使用当前目标，传入 `local` 表示本机。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -244,7 +244,7 @@ pnpm install --frozen-lockfile
 python3 release/build-web.py
 ~~~
 
-Windows 可使用 `python` 代替 `python3`。脚本会构建并内嵌 Web 页面，在 `target/portable/v0.17.5/` 生成压缩包和 SHA256 校验文件。需要手动构建时，先执行 `pnpm run build:web`，再执行 `cargo build --release --locked -p lingkong-daemon -p lingkong-mcp -p lingkong-cli` 并将同平台的 `lingkong-ssh` 辅助程序放在同一目录。使用 `python3 release/test-web.py target/release` 验证本机临时 SSH 服务、MCP、CLI 和授权切换。安装 Python Playwright 和对应浏览器后，可追加 `--browser` 测试 Web 界面，或用 `python3 release/test-display.py target/release/lingkongd` 测试模拟桌面。Windows 上使用 Edge 并为程序路径添加 `.exe`。测试不访问真实桌面、私钥或用户配置。
+Windows 可使用 `python` 代替 `python3`。脚本会构建并内嵌 Web 页面，在 `target/portable/v0.17.6/` 生成压缩包和 SHA256 校验文件。需要手动构建时，先执行 `pnpm run build:web`，再执行 `cargo build --release --locked -p lingkong-daemon -p lingkong-mcp -p lingkong-cli` 并将同平台的 `lingkong-ssh` 辅助程序放在同一目录。使用 `python3 release/test-web.py target/release` 验证本机临时 SSH 服务、MCP、CLI 和授权切换。安装 Python Playwright 和对应浏览器后，可追加 `--browser` 测试 Web 界面，或用 `python3 release/test-display.py target/release/lingkongd` 测试模拟桌面。Windows 上使用 Edge 并为程序路径添加 `.exe`。测试不访问真实桌面、私钥或用户配置。
 
 ### Windows Desktop
 

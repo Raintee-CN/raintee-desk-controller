@@ -1,6 +1,5 @@
-## 灵控 v0.17.5 · 修复后台远控 AI 暂停自锁与状态诊断
+## 灵控 v0.17.6 · 默认关闭实时观屏省流量与 MCP 分辨率说明
 
-- 修复远程后台 MCP 会话中 AI 调用 `cua_session_control(action="pause")` 会把自己锁进 `Paused` 并在 60 秒后触发 `suspended` 的自锁问题；后台模式改为提示使用 `stop` 释放会话，不再锁死。
-- 区分「人工暂停 / 接管」与「被控端已挂起后台自动连接 (`suspended`)」的报错提示，直接给出精确解锁指引（主控端点击「观屏」并由被控端允许，或重启被控端）。
-- 允许 `cua_session_control(action="status")` 在远程暂停或挂起状态下正常返回诊断信息，不再被硬拦截。
-- Windows 安装包 **LingKong-v0.17.5-windows-x64-setup.exe** 包含 Desktop、MCP、CLI 与 SSH 辅助程序，保留原有配置。
+- 默认关闭「跟随 AI」自动实时观屏预览流，且配对新设备、导入配对串或切换 AI 目标时不再自动拉取实时视频流，大幅降低公网中继流量消耗；需要观看或手动接管时点击设备旁的「观屏」或手动开启「跟随 AI」即可。
+- 明确 `cua_screenshot` 的 MCP 工具参数说明，AI 可按需通过 `max_width`（如 `800-1024` 省流或 `1920/2560/3840` 高清）、`quality`（`30-95`）与 `region`（局部 1:1 放大）动态控制每次截图的分辨率与体积。
+- Windows 安装包 **LingKong-v0.17.6-windows-x64-setup.exe** 包含 Desktop、MCP、CLI 与 SSH 辅助程序，保留原有配置。

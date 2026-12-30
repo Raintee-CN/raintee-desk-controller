@@ -10,7 +10,7 @@ type Reply = Partial<ViewState> & {
 function initial(): ViewState {
   return {
     device: "", phase: "connecting", readOnly: true, image: "", frame: 0, received: 0,
-    monitor: 0, monitors: 1, follow: true, message: "", activity: "", fps: 0, latency: 0, busy: false,
+    monitor: 0, monitors: 1, follow: false, message: "", activity: "", fps: 0, latency: 0, busy: false,
   };
 }
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
